@@ -1022,8 +1022,9 @@ local Fullbright = (function()
 	local function applyBright()
 		Lighting.Brightness = 2
 		Lighting.ClockTime = 14
-		Lighting.FogEnd = 100000
-		Lighting.FogStart = 0
+		-- same values as PlayerTools' fog remover, so the two don't flip fog back and forth every frame
+		if Lighting.FogEnd < 1e5 then Lighting.FogEnd = 100000 end
+		if Lighting.FogStart > Lighting.FogEnd then Lighting.FogStart = 0 end
 		Lighting.GlobalShadows = false
 		Lighting.OutdoorAmbient = Color3.fromRGB(128, 128, 128)
 	end
@@ -2198,7 +2199,7 @@ local function addDropdown(box, idx, opts)
 		obj:Display()
 	end
 
-	local function syncCanvas()
+	local function syncCanvas(keepPos)
 		local contentH = listLay.AbsoluteContentSize.Y
 		if contentH < 8 then
 			contentH = 0
@@ -2210,7 +2211,13 @@ local function addDropdown(box, idx, opts)
 			contentH += 8
 		end
 		listFrame.CanvasSize = UDim2.fromOffset(0, math.max(contentH, 1))
-		listFrame.CanvasPosition = Vector2.zero
+		if keepPos then
+			-- picking an option keeps the list where you were (clamped to the new content)
+			local maxY = math.max(0, contentH - listFrame.AbsoluteSize.Y)
+			listFrame.CanvasPosition = Vector2.new(0, math.clamp(keepPos.Y, 0, maxY))
+		else
+			listFrame.CanvasPosition = Vector2.zero
+		end
 		listFrame.ScrollBarThickness = contentH > (listFrame.AbsoluteSize.Y + 2) and 5 or 0
 	end
 
@@ -2249,7 +2256,7 @@ local function addDropdown(box, idx, opts)
 					obj.Value[name] = true
 				end
 				obj:Display()
-				rebuild()
+				rebuild(true)
 				fireChanged(obj, obj.Value)
 			else
 				obj.Value = raw
@@ -2261,7 +2268,8 @@ local function addDropdown(box, idx, opts)
 		return item
 	end
 
-	rebuild = function()
+	rebuild = function(keepScroll)
+		local keepPos = keepScroll and listFrame.CanvasPosition or nil
 		for _, ch in ipairs(listFrame:GetChildren()) do
 			if ch:IsA('TextButton') or (ch:IsA('TextLabel') and ch.Name == 'EmptyHint') then
 				ch:Destroy()
@@ -2308,8 +2316,8 @@ local function addDropdown(box, idx, opts)
 			empty.LayoutOrder = 1
 			empty.Parent = listFrame
 		end
-		syncCanvas()
-		task.defer(syncCanvas)
+		syncCanvas(keepPos)
+		task.defer(syncCanvas, keepPos)
 	end
 
 	function obj:SetValues(list)
@@ -2331,7 +2339,7 @@ local function addDropdown(box, idx, opts)
 			end
 		end
 		if self._open then
-			rebuild()
+			rebuild(true)
 			placePopup()
 		end
 		self:Display()
@@ -2339,7 +2347,7 @@ local function addDropdown(box, idx, opts)
 
 	function obj:BuildDropdownList()
 		if self._open then
-			rebuild()
+			rebuild(true)
 			placePopup()
 		end
 		self:Display()
@@ -2353,7 +2361,7 @@ local function addDropdown(box, idx, opts)
 		end
 		self:Display()
 		if self._open then
-			rebuild()
+			rebuild(true)
 		end
 		fireChanged(self, self.Value)
 	end
