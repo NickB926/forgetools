@@ -8,7 +8,7 @@
 	Needs workspace/PlayerTools/AtaraxiaLibrary.lua. Autoload: autoexec/03_forgetools.lua.
 ]]
 
-local BUILD = 'forge-tools-v331'
+local BUILD = 'forge-tools-v348'
 local G = getgenv()
 local compile = loadstring or load
 -- (v328) load trace: every startup step and, for the first 2 minutes, memory every 0.5 s go to
@@ -177,6 +177,9 @@ local defaults = {
 	focusQuest = 'Auto',
 	keepOres = {},
 	keepTraitOres = false,
+	dungeonName = 'Eclipse Temple',
+	dungeonTier = 'Normal',
+	dungeonSolo = true,
 	raidTier = 1,
 	raidRetries = 0,
 	raidTicketMax = 5,
@@ -365,10 +368,25 @@ local function char()
 end
 
 local noclip = false
+local noclipWas = false
 track(RunService.Stepped:Connect(function()
 	if not noclip then
+		-- (v342) collisions back on for the body when a glide ends. Nothing did this before: measured,
+		-- the body walked through the lion statues after a glide, and in the temple the bot sank through
+		-- the arena floor twice (y -991,000 once, the run reset the other time).
+		if noclipWas then
+			noclipWas = false
+			local c = LocalPlayer.Character
+			for _, nm in ipairs({ 'HumanoidRootPart', 'UpperTorso', 'LowerTorso', 'Torso', 'Head' }) do
+				local bp = c and c:FindFirstChild(nm)
+				if bp and bp:IsA('BasePart') then
+					bp.CanCollide = true
+				end
+			end
+		end
 		return
 	end
+	noclipWas = true
 	local c = LocalPlayer.Character
 	if not c then
 		return
@@ -2144,6 +2162,7 @@ end
 local _statusText = 'idle'
 local statusLabel
 local statusLog = {}
+G.FTStatusLog = statusLog -- (v343: readable from a probe)
 local lastProgress = os.clock()
 setStatus = function(t)
 	if t ~= _statusText then
@@ -2492,7 +2511,12 @@ local function rockList()
 		-- G.FTZoneOpen[zone] is set; the user's own zone pick still wins.
 		-- v289: same for any zone named '...Closed' - it stood at Island2CaveLavaClosed's Basalt Vein for minutes.)
 		local shut = (zone.Name == 'Island2GoblinCave' or string.find(zone.Name, 'Closed', 1, true) ~= nil) and not (type(G.FTZoneOpen) == 'table' and G.FTZoneOpen[zone.Name]) and settings.mineZone ~= zone.Name
-		if not shut and (settings.mineZone == 'Any' or settings.mineZone == zone.Name) and os.clock() >= (zoneBlocked[zone.Name] or 0) then
+		-- (v341: G.FTMineZoneOverride = a zone name mines only there, whatever the zone setting - the dungeon
+		-- autopilot uses it for the temple's rocks without touching the saved settings)
+		if G.FTMineZoneOverride then
+			shut = zone.Name ~= G.FTMineZoneOverride
+		end
+		if not shut and (G.FTMineZoneOverride or settings.mineZone == 'Any' or settings.mineZone == zone.Name) and os.clock() >= (zoneBlocked[zone.Name] or 0) then
 			for _, sp in ipairs(zone:GetChildren()) do
 				local m = sp:FindFirstChildWhichIsA('Model')
 				local hb = m and m:FindFirstChild('Hitbox')
@@ -2531,7 +2555,7 @@ local function rockList()
 	-- Rock selector: the picked kinds come first, wherever they are. With none of them to be had,
 	-- the next best kind is the one with the most health below the picked ones (huge > large >
 	-- medium > small), and kinds bigger than the picked ones come last.
-	local sel = type(settings.mineRocks) == 'table' and next(settings.mineRocks) and settings.mineRocks or nil
+	local sel = not G.FTMineZoneOverride and type(settings.mineRocks) == 'table' and next(settings.mineRocks) and settings.mineRocks or nil
 	-- (v322, reported "i had selected mine only picked rocks and it just ceases". Rocks spawn as a random
 	-- kind at each spot - island 4's Spirit Cave has 36 spots and only 3 Spirit Rocks up at a time - so
 	-- the zones a picked kind spawns in are learned by seeing it. That memory used to live only until a
@@ -2757,7 +2781,7 @@ local function mineOnce()
 	-- fought: mining goes on. Kinds that have killed us and low health still pull us away, and
 	-- attack markers / projectiles are still stepped out of by the hazard loop.)
 	local function ignored(th)
-		if not settings.ignoreMobs then
+		if not settings.ignoreMobs and not G.FTMineIgnoreMobs then
 			return false
 		end
 		local _, _, hm = char()
@@ -2810,7 +2834,7 @@ local function mineOnce()
 		return takenNow
 	end
 	local okGo, whyGo = tweenTo(standNear(target.hb, 2), { alt = alt, abort = function()
-		if not (settings.autoMine or G.FTQuestWantsOre) or not target.m.Parent or takenByOther() then
+		if not (settings.autoMine or G.FTQuestWantsOre or G.FTMineZoneOverride) or not target.m.Parent or takenByOther() then
 			return true
 		end
 		-- (v321, reported "stops mining sometimes": with Ignore mobs on, a mob within 30 studs of the rock
@@ -2832,7 +2856,7 @@ local function mineOnce()
 	if not okGo then
 		local _, myh = char()
 		why('travel failed: ' .. tostring(whyGo) .. ' nav=' .. tostring(G.FTNavDbg))
-		if (settings.autoMine or G.FTQuestWantsOre) and target.m.Parent and myh and whyGo ~= 'wedged'
+		if (settings.autoMine or G.FTQuestWantsOre or G.FTMineZoneOverride) and target.m.Parent and myh and whyGo ~= 'wedged'
 			and (myh.Position - target.hb.Position).Magnitude > math.max(target.hb.Size.X, target.hb.Size.Z) / 2 + 10 then
 			local fails = (unreachFails[target.m] or 0) + 1
 			unreachFails[target.m] = fails
@@ -2897,8 +2921,9 @@ local function mineOnce()
 	unreachFails[target.m] = nil
 	zoneNoPath[target.zone] = nil
 	local tool = equip('Pickaxe')
+	G.FTMineCur = target -- (v347: read by the dungeon mining recorder)
 	local lastHp, lastChange = target.m:GetAttribute('Health'), os.clock()
-	while alive and (settings.autoMine or G.FTQuestWantsOre) and target.m.Parent do
+	while alive and (settings.autoMine or G.FTQuestWantsOre or G.FTMineZoneOverride) and target.m.Parent do
 		local hp = target.m:GetAttribute('Health') or 0
 		if hp <= 0 then
 			stats.mined += 1
@@ -7404,8 +7429,8 @@ MineHooks.clear = function(pos)
 	if not hrp or (hrp.Position - pos).Magnitude > 80 then
 		return false -- far away: walk there first, deal with mobs when we actually meet them
 	end
-	if settings.ignoreMobs and not settings.autoMobs then
-		return false -- (v291: "ignore mobs" - the rock is mined with them around)
+	if (settings.ignoreMobs and not settings.autoMobs) or G.FTMineIgnoreMobs then
+		return false -- (v291: "ignore mobs" - the rock is mined with them around; v343: also while mining in a dungeon)
 	end
 	local n, list = mobsNear(pos, 22)
 	if n == 0 or not mobFightable(list[1]) then
@@ -11212,6 +11237,7 @@ do
 	UI.abyss = abyss:AddLeftGroupbox('Abyss')
 	UI.boss = abyss:AddLeftGroupbox('Boss')
 	UI.raids = abyss:AddRightGroupbox('Raids')
+	UI.dungeon = abyss:AddRightGroupbox('Dungeon')
 	local quests = Window:AddTab('Quests', 'scroll')
 	UI.quests = quests:AddLeftGroupbox('Quests')
 	UI.rewards = quests:AddRightGroupbox('Rewards')
@@ -11245,21 +11271,36 @@ pcall(function()
 	if G.FTTeleportConn then
 		G.FTTeleportConn:Disconnect()
 	end
+	-- (v344) the same carry-over file, written on demand: a reload from outside calls this so every
+	-- toggle comes back exactly as it is now (it used to be rebuilt from the settings file, which still
+	-- holds toggles from before the last fresh load - that turned 7 off toggles back on once)
+	G.FTWriteSession = function()
+		local on = {}
+		for key in pairs(toggleKeys) do
+			on[key] = settings[key] == true
+		end
+		return pcall(writefile, sessionPath, HttpService:JSONEncode({ t = os.time(), on = on }))
+	end
 	G.FTTeleportConn = LocalPlayer.OnTeleport:Connect(function(state)
 		if state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress then
-			local on = {}
-			for key in pairs(toggleKeys) do
-				on[key] = settings[key] == true
-			end
-			pcall(writefile, sessionPath, HttpService:JSONEncode({ t = os.time(), on = on }))
+			G.FTWriteSession()
 		end
 	end)
 end)
+-- (v344) toggles that stay as you left them across loads. Auto play dungeon only acts inside a run,
+-- and the carry-over on the teleport into the temple was seen failing (the bot stood in the run).
+local STICKY = { autoDungeonPlay = true }
 local function bindToggle(box, idx, key, text, tip)
 	toggleKeys[key] = true
-	settings[key] = resume[key] == true
+	settings[key] = resume[key] == true or (STICKY[key] and settings[key .. 'Sticky'] == true) or false
+	if STICKY[key] then
+		settings[key .. 'Sticky'] = settings[key]
+	end
 	box:AddToggle(idx, { Text = text, Default = settings[key], Tooltip = tip }):OnChanged(function(v)
 		settings[key] = v == true
+		if STICKY[key] then
+			settings[key .. 'Sticky'] = v == true
+		end
 		save()
 		if not v then
 			stopTween()
@@ -11791,6 +11832,166 @@ bindSlider(UI.raids, 'FTRaidTicketMax', 'raidTicketMax', 'Raid tickets to farm b
 UI.raids:AddButton('Start ONE raid (spends 1 Raid Ticket)', function()
 	G.FTRaidStart = { tier = tonumber(settings.raidTier) or 1 }
 end)
+-- Auto dungeon (v332, asked for: "dungeon, eclipse temple, want auto start, make it pick solo (squad 1
+-- players), difficulty selection as well"). Read from the game's Event page (EventPage.DungeonView):
+-- its Enter button is DungeonService:Enter(name, tier) - a solo start with whoever is in your party
+-- (its Find match / squad size is the matchmaking queue, not used here). The temple has no entry
+-- item, so a start costs nothing. A difficulty is only open once the one before it is cleared; a
+-- locked pick falls back to the highest open one (and says so). Starts from an island when you are
+-- not already in a dungeon, the Abyss or a raid, and waits while Auto Abyss / Auto raid are on (they
+-- would fight over where to go). Only the start - the puzzles inside are not done by the bot.
+do
+	local DUN, TIERS
+	pcall(function()
+		DUN = require(RS.Shared.Data.Dungeon)
+	end)
+	pcall(function()
+		TIERS = require(RS.Shared.RaidTiers)
+	end)
+	local names = {}
+	for n in pairs(DUN and type(DUN.Dungeons) == 'table' and DUN.Dungeons or {}) do
+		names[#names + 1] = tostring(n)
+	end
+	table.sort(names)
+	if #names == 0 then
+		names = { 'Eclipse Temple' }
+	end
+	if not table.find(names, settings.dungeonName) then
+		settings.dungeonName = names[1]
+	end
+	local tierNames = { 'Normal', 'Epic', 'Legendary', 'Mythic' }
+	pcall(function()
+		local t = {}
+		for i, v in ipairs(DUN.Dungeons[settings.dungeonName].Config.Tiers) do
+			t[i] = tostring(v.Name or ('Tier ' .. i))
+		end
+		if #t > 0 then
+			tierNames = t
+		end
+	end)
+	if not table.find(tierNames, settings.dungeonTier) then
+		settings.dungeonTier = tierNames[1]
+	end
+	local islandIds = {}
+	pcall(function()
+		for _, isl in ipairs(require(RS.Shared.Data.Islands).Data) do
+			islandIds[isl.PlaceId] = true
+		end
+	end)
+	local function cleared(name)
+		local d = data()
+		local r = d and type(d.Raids) == 'table' and d.Raids[name]
+		return type(r) == 'table' and math.floor(tonumber(r.ClearedTier) or 0) or 0
+	end
+	local function pickTier(name)
+		local want = table.find(tierNames, settings.dungeonTier) or 1
+		local c = cleared(name)
+		local okU, open = pcall(function()
+			return TIERS.IsUnlocked(name, want, c)
+		end)
+		if okU and open == false then
+			local okH, hi = pcall(function()
+				return TIERS.GetHighestUnlocked(name, c)
+			end)
+			return math.max(1, math.floor(okH and tonumber(hi) or 1)), want
+		end
+		return want, want
+	end
+	local function say(sx)
+		setStatus(sx)
+		statusLog[#statusLog + 1] = os.date('%H:%M:%S ') .. sx
+	end
+	local lastTry, fails = -1e9, 0
+	task.spawn(function()
+		while alive do
+			task.wait(3)
+			if not settings.autoDungeon then
+				fails = 0
+				continue
+			end
+			if workspace:GetAttribute('DungeonRun') or workspace:GetAttribute('AbyssRun')
+				or (next(islandIds) ~= nil and not islandIds[game.PlaceId]) then
+				fails = 0 -- (inside a run: nothing to start)
+				continue
+			end
+			if settings.autoAbyss or settings.autoRaid or G.FTBossFight then
+				if os.clock() - lastTry > 60 then
+					lastTry = os.clock()
+					say('auto dungeon is waiting: turn off Auto Abyss / Auto raid for it to start')
+				end
+				continue
+			end
+			if os.clock() - lastTry < (fails >= 3 and 300 or 45) then
+				continue
+			end
+			lastTry = os.clock()
+			local name = settings.dungeonName
+			local tier, want = pickTier(name)
+			if settings.dungeonSolo ~= false then
+				local pc = controller('PartyController')
+				if pc and pc.CurrentParty then
+					say('dungeon: leaving your party to go in solo')
+					pcall(function()
+						service('PartyService'):Leave():await()
+					end)
+					task.wait(2)
+				end
+			end
+			say(('dungeon: starting %s on %s%s'):format(name, tostring(tierNames[tier] or tier),
+				tier ~= want and (' (' .. tostring(tierNames[want]) .. ' is not unlocked yet - clear ' .. tostring(tierNames[want - 1] or 'the one before') .. ' first)') or ''))
+			local DS = service('DungeonService')
+			pcall(function()
+				DS:ChooseTier(name, tier):await() -- (what the menu sends when you pick a difficulty)
+			end)
+			-- (v338) the menu's start is its FIND MATCH button with Squad 1 ("SOLO RUN"): the game's
+			-- matchmaking module, Search(dungeon, tier, squad, min GS). DungeonService:Enter answers false
+			-- (measured 4 times in a row) - kept only as a fallback.
+			local squad = settings.dungeonSolo ~= false and 1 or 4
+			local ok, a1, a2 = pcall(function()
+				local mm = controller('UIController').Modules.Matchmaking
+				if mm.State and mm.State.Mode == 'Searching' then
+					return 'already searching'
+				end
+				mm:Search(name, tier, squad, 0)
+				return 'find match, squad ' .. squad
+			end)
+			if not ok then
+				ok, a1, a2 = pcall(function()
+					return DS:Enter(name, tier):await()
+				end)
+			end
+			-- a start teleports us (this script stops here and comes back with the new place)
+			local t0 = os.clock()
+			while alive and os.clock() - t0 < 25 and not workspace:GetAttribute('DungeonRun') do
+				task.wait(1)
+			end
+			if alive and not workspace:GetAttribute('DungeonRun') then
+				fails += 1
+				say(('dungeon: the game did not start it (answer %s %s %s)%s'):format(tostring(ok), tostring(a1), tostring(a2),
+					fails >= 3 and ' - trying again in 5 min' or ' - trying again shortly'))
+			end
+		end
+	end)
+	UI.dungeon:AddLabel('Starts a dungeon solo (squad of 1) on the difficulty below whenever you are on an island and not in a run. Free - no ticket. Uses the menu Find Match button (squad 1 = solo run). Turn on Auto play dungeon to have the bot do the run.', true)
+	bindDropdown(UI.dungeon, 'FTDungeonName', 'dungeonName', 'Dungeon', names, 'Which dungeon to start.')
+	bindDropdown(UI.dungeon, 'FTDungeonTier', 'dungeonTier', 'Difficulty', tierNames, 'Normal, Epic, Legendary, Mythic. Each one opens after you clear the one before it; a locked pick starts the highest open one instead.')
+	UI.dungeon:AddToggle('FTDungeonSolo', { Text = 'Solo (leave my party first)', Default = settings.dungeonSolo ~= false, Tooltip = 'On: if you are in a party, it is left before going in, so the run is just you. Off: your party comes along.' }):OnChanged(function(v)
+		settings.dungeonSolo = v == true
+		save()
+	end)
+	bindToggle(UI.dungeon, 'FTAutoDungeonPlay', 'autoDungeonPlay', 'Auto play dungeon', 'Inside a dungeon: fights the mobs, walks to each objective, solves the lion puzzle and holds E at the pillars and statues. What it meets is logged to forgetools_dungeonlog.txt.')
+	bindToggle(UI.dungeon, 'FTAutoDungeon', 'autoDungeon', 'Auto start dungeon', 'Starts the dungeon above (solo, on the difficulty picked) whenever you are on an island and not in a dungeon, the Abyss or a raid. Waits while Auto Abyss or Auto raid is on.')
+	UI.dungeon:AddButton('Start the dungeon once now', function()
+		lastTry, fails = -1e9, 0
+		local was = settings.autoDungeon
+		settings.autoDungeon = true
+		task.delay(10, function()
+			if not was then
+				settings.autoDungeon = false
+			end
+		end)
+	end)
+end
 UI.combatMisc:AddButton('Weapon DPS test (dummies)', function()
 	G.FTDpsTest = true
 end)
@@ -12503,156 +12704,7 @@ UI.script:AddToggle('FTAutoload', { Text = 'Autoload on this account', Default =
 	save()
 end)
 
----------------------------------------------------------------------------
--- Ping watchdog (v330, asked for: a friend's ping climbs to 10k+ and stays there, only in the Abyss,
--- only with the script and Auto mobs on - his FPS stays fine, so something is clogging the line).
--- Every server call (FireServer / InvokeServer) is counted per second, ours and the game's. When
--- the ping goes over 2 s: the last 30 s of calls, the build, the status and every setting are added
--- to PlayerTools/forgetools_pingreport.txt, and the script's own server calls are held back (the
--- bot just stands there) until the ping is under 0.6 s for 3 s - at most 60 s, then it carries on
--- and does not hold again for 2 min (so a laggy server never stalls it for good). StopBlock always
--- goes through so the guard is never left up.
----------------------------------------------------------------------------
-do
-	local Stats = game:GetService('Stats')
-	local NET = { sec = {}, cur = {}, hold = false, dropped = 0, lastReport = -1e9, frames = 0, fps = 0 }
-	G.FTNet = NET
-	local REPORT_PATH = 'PlayerTools/forgetools_pingreport.txt'
-	if not G.FTNetHooked and type(hookmetamethod) == 'function' and type(getnamecallmethod) == 'function' then
-		-- installed once per game session: it reads G.FTNet each call, so reloads swap the state
-		-- instead of stacking hooks (unload sets G.FTNet = nil and the hook just passes calls on)
-		local cc = type(checkcaller) == 'function' and checkcaller or function()
-			return false
-		end
-		local wrap = type(newcclosure) == 'function' and newcclosure or function(f)
-			return f
-		end
-		local okH = pcall(function()
-			local old
-			old = hookmetamethod(game, '__namecall', wrap(function(self, ...)
-				local st = G.FTNet
-				if st then
-					local m = getnamecallmethod()
-					if m == 'FireServer' or m == 'InvokeServer' then
-						local mine = cc()
-						local okN, nm = pcall(function()
-							return self.Name
-						end)
-						nm = okN and tostring(nm) or '?'
-						local k = (mine and 'script ' or 'game ') .. m .. ' ' .. nm
-						st.cur[k] = (st.cur[k] or 0) + 1
-						if mine and st.hold and nm ~= 'StopBlock' then
-							st.dropped += 1
-							return nil
-						end
-					end
-				end
-				return old(self, ...)
-			end))
-		end)
-		G.FTNetHooked = okH or nil
-	end
-	local function ping()
-		local ok, v = pcall(function()
-			return Stats.Network.ServerStatsItem['Data Ping']:GetValue()
-		end)
-		return ok and tonumber(v) or 0
-	end
-	local function writeReport(p)
-		local tot = {}
-		for _, s in ipairs(NET.sec) do
-			for k, v in pairs(s) do
-				tot[k] = (tot[k] or 0) + v
-			end
-		end
-		local arr = {}
-		for k, v in pairs(tot) do
-			arr[#arr + 1] = { k, v }
-		end
-		table.sort(arr, function(a, b)
-			return a[2] > b[2]
-		end)
-		local set = {}
-		for k, v in pairs(settings) do
-			if type(v) ~= 'table' and v ~= false then
-				set[#set + 1] = k .. '=' .. tostring(v)
-			end
-		end
-		table.sort(set)
-		local secs = math.max(1, #NET.sec)
-		local L = {
-			('==== %s  %s  place %s  ping %d ms  upload %.1f KB/s  download %.1f KB/s  fps %d'):format(
-				os.date('%Y-%m-%d %H:%M:%S'), BUILD, tostring(game.PlaceId), p,
-				tonumber(Stats.DataSendKbps) or -1, tonumber(Stats.DataReceiveKbps) or -1, NET.fps),
-			'status: ' .. tostring(_statusText),
-			('server calls over the last %d s (per second in brackets):'):format(secs),
-		}
-		for i = 1, math.min(20, #arr) do
-			L[#L + 1] = ('  %5d (%.1f/s)  %s'):format(arr[i][2], arr[i][2] / secs, arr[i][1])
-		end
-		if #arr == 0 then
-			L[#L + 1] = '  (none counted' .. (G.FTNetHooked and ')' or ' - this executor has no hookmetamethod)')
-		end
-		L[#L + 1] = 'last status lines:'
-		for i = math.max(1, #statusLog - 12), #statusLog do
-			L[#L + 1] = '  ' .. tostring(statusLog[i])
-		end
-		L[#L + 1] = 'settings: ' .. table.concat(set, ' ')
-		pcall(function()
-			local prev = isfile(REPORT_PATH) and readfile(REPORT_PATH) or ''
-			if #prev > 60000 then
-				prev = prev:sub(-40000)
-			end
-			writefile(REPORT_PATH, prev .. table.concat(L, '\n') .. '\n\n')
-		end)
-	end
-	track(RunService.Heartbeat:Connect(function()
-		NET.frames += 1
-	end))
-	-- real left clicks reaching the game (an auto clicker shows up here): every one makes the game
-	-- send ToolActivated, and keeps sending it every 0.1 s while the button is held
-	track(game:GetService('UserInputService').InputBegan:Connect(function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 then
-			NET.cur['input left clicks'] = (NET.cur['input left clicks'] or 0) + 1
-		end
-	end))
-	task.spawn(function()
-		local holdAt, coolUntil, okSince = 0, 0, nil
-		while alive do
-			task.wait(1)
-			NET.fps, NET.frames = NET.frames, 0
-			table.insert(NET.sec, 1, NET.cur)
-			NET.cur = {}
-			NET.sec[31] = nil
-			local p = ping()
-			NET.ping = p
-			pcall(clearStuckHold, controller('ToolController'))
-			if p > 2000 then
-				if os.clock() - NET.lastReport > 60 then
-					NET.lastReport = os.clock()
-					writeReport(p)
-				end
-				if not NET.hold and os.clock() > coolUntil then
-					NET.hold, holdAt, okSince, NET.dropped = true, os.clock(), nil, 0
-				end
-			end
-			if NET.hold then
-				okSince = p < 600 and (okSince or os.clock()) or nil
-				local tooLong = os.clock() - holdAt > 60
-				if (okSince and os.clock() - okSince >= 3) or tooLong then
-					NET.hold = false
-					if tooLong then
-						coolUntil = os.clock() + 120
-					end
-					setStatus(('ping back to %d ms - carrying on (%d server calls were held; see forgetools_pingreport.txt)'):format(p, NET.dropped))
-				else
-					setStatus(('ping %d ms - holding the script\'s server calls until it comes down (%d held)'):format(p, NET.dropped))
-				end
-			end
-		end
-	end)
-end
-UI.script:AddLabel('Ping watchdog: over 2 s ping, it writes what was being sent to PlayerTools/forgetools_pingreport.txt and pauses the script\'s server calls until ping recovers.', true)
+-- (v337: the ping watchdog from v330 was taken off on request)
 
 ---------------------------------------------------------------------------
 -- Main loop: forge > sell > mobs > mine
@@ -13064,6 +13116,778 @@ task.spawn(function()
 	end
 end)
 
+-- Dungeon autopilot (v333, asked for: auto-play the Eclipse Temple). The game says what to do next
+-- in two workspace attributes: DungeonStep (index into Data.Dungeon.Dungeons[name].Steps) and
+-- DungeonTarget (where the objective marker is). Walking steps (Go / Escape) are done by walking to
+-- the marker; mobs near us are fought first. Other step types are logged to
+-- PlayerTools/forgetools_dungeonlog.txt (every prompt and puzzle piece that appears) while they get
+-- worked out, and the bot only fights there for now.
+local DungeonPlay = {}
+-- (v340: a function, not a do-block - the main chunk is at Luau's 200 local limit)
+;(function()
+	local DUN
+	pcall(function()
+		DUN = require(RS.Shared.Data.Dungeon)
+	end)
+	local LOG = 'PlayerTools/forgetools_dungeonlog.txt'
+	local function log(sx)
+		pcall(function()
+			local prev = isfile(LOG) and readfile(LOG) or ''
+			if #prev > 120000 then
+				prev = prev:sub(-80000)
+			end
+			writefile(LOG, prev .. os.date('%H:%M:%S ') .. sx .. '\n')
+		end)
+	end
+	DungeonPlay.log = log
+	local function posOf(x)
+		local ok, p = pcall(function()
+			if x:IsA('BasePart') then
+				return x.Position
+			elseif x:IsA('Attachment') then
+				return x.WorldPosition
+			elseif x:IsA('Model') then
+				return x:GetPivot().Position
+			end
+		end)
+		return ok and p or nil
+	end
+	DungeonPlay.posOf = posOf
+	local function stepInfo()
+		local name = workspace:GetAttribute('DungeonRun')
+		local n = tonumber(workspace:GetAttribute('DungeonStep')) or 0
+		local cfg = DUN and DUN.Dungeons and DUN.Dungeons[name]
+		return name, n, cfg and cfg.Steps and cfg.Steps[n] or nil
+	end
+	DungeonPlay.stepInfo = stepInfo
+	-- (v340) fall guard. Seen live: NickB925 dropped out of the arena in the final boss phase, the game
+	-- did not catch it, it fell to y -991,000 and the bot set off on a 1,000,000 stud glide back. The
+	-- user's pick: teleport to the objective. Runs beside the main loop (a glide blocks the main loop).
+	local guardOn = false
+	local function fallGuard()
+		if guardOn then
+			return
+		end
+		guardOn = true
+		local lastSafe
+		task.spawn(function()
+			while alive do
+				task.wait(0.5)
+				local name = workspace:GetAttribute('DungeonRun')
+				if name and settings.autoDungeonPlay then
+					local voidY = 252
+					pcall(function()
+						voidY = tonumber(DUN.HubEntry(name).VoidY) or voidY
+					end)
+					local _, hrp, hum = char()
+					if hrp and hum and hum.Health > 0 then
+						local y = hrp.Position.Y
+						if y > voidY + 5 and hum.FloorMaterial ~= Enum.Material.Air then
+							lastSafe = hrp.Position
+						elseif y < voidY - 20 then
+							local tgt = workspace:GetAttribute('DungeonTarget')
+							local to = typeof(tgt) == 'Vector3' and tgt or lastSafe
+							if to then
+								pcall(stopTween)
+								hrp.AssemblyLinearVelocity = Vector3.zero
+								hrp.CFrame = CFrame.new(to + Vector3.new(0, 4, 0))
+								G.FTFallFixes = (G.FTFallFixes or 0) + 1
+								log(('fell to y %.0f - put back at the objective %s'):format(y, tostring(to)))
+								setStatus('dungeon: fell out of the map - put back at the objective')
+								task.wait(1.5)
+							end
+						end
+					end
+				end
+			end
+		end)
+	end
+	-- study log: step changes, and anything with a prompt or a puzzle-ish name that shows up
+	local watched = false
+	local function watch()
+		if watched then
+			return
+		end
+		watched = true
+		fallGuard()
+		local lastStep
+		task.spawn(function()
+			while alive do
+				task.wait(0.5)
+				if workspace:GetAttribute('DungeonRun') then
+					local name, n, st = stepInfo()
+					local key = tostring(n) .. '|' .. tostring(workspace:GetAttribute('DungeonPhase')) .. '|' .. tostring(workspace:GetAttribute('DungeonProgress'))
+					if key ~= lastStep then
+						lastStep = key
+						log(('step %s %s (%s) phase=%s progress=%s goal=%s target=%s'):format(tostring(n), st and tostring(st.Title) or '?', st and tostring(st.Type) or '?',
+							tostring(workspace:GetAttribute('DungeonPhase')), tostring(workspace:GetAttribute('DungeonProgress')),
+							tostring(workspace:GetAttribute('DungeonGoal')), tostring(workspace:GetAttribute('DungeonTarget'))))
+					end
+				end
+			end
+		end)
+		track(workspace.DescendantAdded:Connect(function(x)
+			if not workspace:GetAttribute('DungeonRun') then
+				return
+			end
+			local nm = string.lower(x.Name)
+			if x:IsA('ProximityPrompt') then
+				task.defer(function()
+					log(('prompt + %s | action=%s obj=%s hold=%.1f dist=%s en=%s at %s'):format(x:GetFullName(), tostring(x.ActionText), tostring(x.ObjectText),
+						tonumber(x.HoldDuration) or -1, tostring(x.MaxActivationDistance), tostring(x.Enabled), tostring(x.Parent and posOf(x.Parent))))
+				end)
+			elseif (x:IsA('Model') or x:IsA('BasePart')) and (nm:find('lion') or nm:find('tile') or nm:find('statue') or nm:find('pillar') or nm:find('puzzle') or nm:find('core')) then
+				task.defer(function()
+					local attrs = {}
+					for k, v in pairs(x:GetAttributes()) do
+						attrs[#attrs + 1] = k .. '=' .. tostring(v)
+					end
+					log(('part + %s [%s] at %s %s'):format(x:GetFullName(), x.ClassName, tostring(posOf(x)), table.concat(attrs, ' ')))
+				end)
+			end
+		end))
+	end
+	-- ---- Lion puzzle (step type StatuePuzzle). Learned from a hand solve (v334): 4 lions and 4 green
+	-- tiles on a grid of 11.375 stud cells, lined up with the tiles' LookVector. Walking into a lion
+	-- pushes it one cell the way you walk. On a tile its prompt turns from "Reset" into "Turn"; each E
+	-- turns it 90 degrees, and when it faces the right way the prompt switches off and progress goes up.
+	-- After the 4 lions, the step goes on with a fight (goal 5), which the mob code does.
+	local CELL = 11.375
+	local function flat(v)
+		return Vector3.new(v.X, 0, v.Z)
+	end
+	local function puzzleParts()
+		local lv = workspace:FindFirstChild('RaidLevels')
+		lv = lv and lv:FindFirstChild('1')
+		local tiles, lions = {}, {}
+		if not lv then
+			return tiles, lions
+		end
+		local pz = lv:FindFirstChild('DungeonPuzzle')
+		for _, t in ipairs(pz and pz:GetChildren() or {}) do
+			if t.Name == 'LionTile' and t:IsA('BasePart') then
+				tiles[#tiles + 1] = t
+			end
+		end
+		for _, d in ipairs(lv:GetDescendants()) do
+			if d:IsA('ProximityPrompt') and d.Name == 'DungeonLion' then
+				local holder = d.Parent
+				local part = holder and (holder:IsA('BasePart') and holder or holder.Parent)
+				if part and part:IsA('BasePart') then
+					lions[#lions + 1] = { part = part, prompt = d }
+				end
+			end
+		end
+		return tiles, lions
+	end
+	local pushFails = {}
+	local function cellsBetween(a, b, U, V)
+		local d = flat(b - a)
+		return math.floor(d:Dot(U) / CELL + 0.5), math.floor(d:Dot(V) / CELL + 0.5)
+	end
+	local function lionDone(L)
+		return L.prompt.ActionText == 'Turn' and not L.prompt.Enabled
+	end
+	local function lionOnTile(L)
+		return L.prompt.ActionText == 'Turn'
+	end
+	-- get to a spot without shoving lions on the way: glide over in the air, then drop
+	local function hopTo(pos)
+		local _, hrp = char()
+		if not hrp then
+			return
+		end
+		if (flat(pos) - flat(hrp.Position)).Magnitude < 2.5 then
+			return
+		end
+		pcall(tweenTo, CFrame.new(pos + Vector3.new(0, 9, 0)), { noHop = true })
+		noclip = false
+		task.wait(0.6)
+	end
+	-- (v335) a glide leaves the body with collisions off (noclip only ever switches them off), and a
+	-- body that does not collide walks straight through a lion - measured: 9 pushes, 0 studs moved
+	local function solidBody()
+		noclip = false
+		local c = LocalPlayer.Character
+		for _, nm in ipairs({ 'HumanoidRootPart', 'UpperTorso', 'LowerTorso', 'Torso', 'Head' }) do
+			local bp = c and c:FindFirstChild(nm)
+			if bp and bp:IsA('BasePart') then
+				bp.CanCollide = true
+			end
+		end
+	end
+	-- (v348, asked for: walk the lions instead of gliding over after every push) Ground walking between
+	-- pushes, along a route that keeps clear of every lion (brushing one would push it). Routes tried:
+	-- straight, the two L-shaped routes along the grid, and around the given lion on either side.
+	-- Only when none is clear, or the walk stalls, it falls back to the glide.
+	local RunS = game:GetService('RunService')
+	local function segDist(a, b, p)
+		local ab = b - a
+		local t = ab.Magnitude > 0.01 and math.clamp((p - a):Dot(ab) / ab:Dot(ab), 0, 1) or 0
+		return (a + ab * t - p).Magnitude
+	end
+	local function lionRadius(L)
+		local s = L.part.Size
+		return math.max(s.X, s.Z) / 2
+	end
+	local function routeClear(pts, lions, exceptLast)
+		for i = 1, #pts - 1 do
+			for _, O in ipairs(lions) do
+				local c = flat(O.part.Position)
+				local need = lionRadius(O) + 3
+				if i == #pts - 1 and exceptLast == O then
+					-- (walking up to this lion: never closer than where we end up)
+					need = math.min(need, (pts[#pts] - c).Magnitude - 0.5)
+				end
+				if segDist(pts[i], pts[i + 1], c) < need then
+					return false
+				end
+			end
+		end
+		return true
+	end
+	local function routeLen(pts)
+		local n = 0
+		for i = 1, #pts - 1 do
+			n += (pts[i + 1] - pts[i]).Magnitude
+		end
+		return n
+	end
+	local function walkRoute(pts, y)
+		local _, hrp, hum = char()
+		if not (hrp and hum) then
+			return false
+		end
+		solidBody()
+		local cur = 2
+		local dir = Vector3.zero
+		pcall(function()
+			RunS:BindToRenderStep('FTLionWalk', Enum.RenderPriority.Character.Value + 5, function()
+				hum:Move(dir, false)
+			end)
+		end)
+		local ok = true
+		local lastP, lastT = flat(hrp.Position), os.clock()
+		while cur <= #pts do
+			local here = flat(hrp.Position)
+			local to = pts[cur] - here
+			if to.Magnitude < 1.6 then
+				cur += 1
+			else
+				dir = to.Unit
+				if (here - lastP).Magnitude > 1 then
+					lastP, lastT = here, os.clock()
+				elseif os.clock() - lastT > 1.5 then
+					ok = false -- (stuck against something)
+					break
+				end
+			end
+			solidBody()
+			task.wait()
+		end
+		dir = Vector3.zero
+		pcall(function()
+			RunS:UnbindFromRenderStep('FTLionWalk')
+		end)
+		hum:Move(Vector3.zero, false)
+		return ok
+	end
+	-- walk to pos; `L` = the lion we are walking up to (the last leg may end beside it)
+	local function walkTo(pos, lions, U, V, L)
+		local _, hrp = char()
+		if not hrp then
+			return
+		end
+		local a, b = flat(hrp.Position), flat(pos)
+		if (b - a).Magnitude < 2 then
+			return
+		end
+		local routes = {
+			{ a, b },
+			{ a, a + U * (b - a):Dot(U), b },
+			{ a, a + V * (b - a):Dot(V), b },
+		}
+		if L then
+			-- around the lion: out to its side, along it, then in behind it
+			local c = flat(L.part.Position)
+			local off = lionRadius(L) + 4.5
+			for _, side in ipairs({ U, -U, V, -V }) do
+				local s1 = c + side * off
+				local across = b - c
+				across = across - side * across:Dot(side)
+				routes[#routes + 1] = { a, a + side * (s1 - a):Dot(side), s1 + across, b }
+				routes[#routes + 1] = { a, s1, s1 + across, b }
+			end
+		end
+		local best
+		for _, r in ipairs(routes) do
+			if routeClear(r, lions, L) and (not best or routeLen(r) < routeLen(best)) then
+				best = r
+			end
+		end
+		if best and walkRoute(best) then
+			return
+		end
+		hopTo(Vector3.new(pos.X, hrp.Position.Y, pos.Z))
+	end
+	local function besideLion(L, hrp)
+		local away = flat(hrp.Position - L.part.Position)
+		away = away.Magnitude > 0.1 and away.Unit or Vector3.new(1, 0, 0)
+		local p = L.part.Position + away * 7
+		return Vector3.new(p.X, hrp.Position.Y, p.Z)
+	end
+	local function solvePuzzle()
+		local tiles, lions = puzzleParts()
+		if #tiles == 0 or #lions == 0 then
+			return false, 'no puzzle pieces found yet'
+		end
+		local U = flat(tiles[1].CFrame.LookVector).Unit
+		local V = Vector3.new(-U.Z, 0, U.X)
+		local _, hrp, hum = char()
+		if not hrp or not hum then
+			return true
+		end
+		-- 1) a lion on a tile that still needs turning: press E on it
+		for _, L in ipairs(lions) do
+			if lionOnTile(L) and not lionDone(L) then
+				walkTo(besideLion(L, hrp), lions, U, V, L)
+				setStatus('dungeon: lion puzzle - turning a lion (E)')
+				if fireproximityprompt then
+					pcall(fireproximityprompt, L.prompt)
+				end
+				task.wait(0.7)
+				return true
+			end
+		end
+		-- 2) free tiles and lions still to place, best matching (fewest pushes)
+		local free = {}
+		for _, t in ipairs(tiles) do
+			local taken = false
+			for _, L in ipairs(lions) do
+				if lionOnTile(L) and (flat(L.part.Position) - flat(t.Position)).Magnitude < 8 then
+					taken = true
+				end
+			end
+			if not taken then
+				free[#free + 1] = t
+			end
+		end
+		local todo = {}
+		for _, L in ipairs(lions) do
+			if not lionOnTile(L) then
+				todo[#todo + 1] = L
+			end
+		end
+		if #todo == 0 then
+			setStatus('dungeon: lion puzzle - all lions placed, waiting')
+			task.wait(0.5)
+			return true
+		end
+		local best, bestCost = nil, math.huge
+		local function perm(i, used, acc, cost)
+			if cost >= bestCost then
+				return
+			end
+			if i > #todo then
+				best, bestCost = table.clone(acc), cost
+				return
+			end
+			for j, t in ipairs(free) do
+				if not used[j] then
+					local du, dv = cellsBetween(todo[i].part.Position, t.Position, U, V)
+					used[j] = true
+					acc[i] = t
+					perm(i + 1, used, acc, cost + math.abs(du) + math.abs(dv))
+					used[j] = false
+				end
+			end
+		end
+		perm(1, {}, {}, 0)
+		if not best then
+			return false, 'no tile left for a lion'
+		end
+		-- 3) pick a lion whose path is clear of the other lions, and push it one cell
+		local function blocked(L, from, dir, n)
+			for k = 1, n do
+				local c = from + dir * (CELL * k)
+				for _, O in ipairs(lions) do
+					if O ~= L and (flat(O.part.Position) - flat(c)).Magnitude < CELL * 0.6 then
+						return true
+					end
+				end
+			end
+			return false
+		end
+		local pick, risky
+		for i, L in ipairs(todo) do
+			if (pushFails[L.part] or 0) < 3 then
+				local du, dv = cellsBetween(L.part.Position, best[i].Position, U, V)
+				local p0 = flat(L.part.Position)
+				local legs = {}
+				if dv ~= 0 then
+					legs[#legs + 1] = { dir = V * math.sign(dv), n = math.abs(dv), other = U * math.sign(du), m = math.abs(du) }
+				end
+				if du ~= 0 then
+					legs[#legs + 1] = { dir = U * math.sign(du), n = math.abs(du), other = V * math.sign(dv), m = math.abs(dv) }
+				end
+				for _, g in ipairs(legs) do
+					local corner = p0 + g.dir * (CELL * g.n)
+					if not blocked(L, p0, g.dir, g.n) and not blocked(L, corner, g.other, g.m) then
+						pick = { L = L, dir = g.dir, n = g.n }
+						break
+					end
+				end
+				if pick then
+					break
+				end
+				if not risky and legs[1] then
+					risky = { L = L, dir = legs[1].dir, n = 1 }
+				end
+			end
+		end
+		pick = pick or risky
+		if not pick then
+			-- stuck: reset a lion (hold E on its Reset prompt)
+			local L = todo[1]
+			walkTo(besideLion(L, hrp), lions, U, V, L)
+			setStatus('dungeon: lion puzzle - stuck, resetting a lion (hold E)')
+			log('puzzle: resetting a stuck lion at ' .. tostring(L.part.Position))
+			if fireproximityprompt then
+				pcall(fireproximityprompt, L.prompt)
+			end
+			for _, O in ipairs(todo) do
+				pushFails[O.part] = 0
+			end
+			task.wait(3)
+			return true
+		end
+		local L, dir, cells = pick.L, pick.dir, math.max(1, pick.n or 1)
+		local start = L.part.Position
+		local stand = flat(start) - dir * (CELL * 0.8)
+		stand = Vector3.new(stand.X, hrp.Position.Y, stand.Z)
+		setStatus(('dungeon: lion puzzle - pushing a lion %d cell%s'):format(cells, cells == 1 and '' or 's'))
+		walkTo(stand, lions, U, V, L)
+		_, hrp, hum = char()
+		if not hrp or not hum then
+			return true
+		end
+		solidBody()
+		task.wait(0.1)
+		-- (v336) walk into it like the keyboard does: Humanoid:MoveTo walks but leaves MoveDirection at
+		-- 0,0,0 (measured), and the lion stayed put with us pressed against it. Move(dir) every frame,
+		-- after the game's own controls (which would put a 0 input back), sets a real walk direction.
+		local RS_ = game:GetService('RunService')
+		pcall(function()
+			RS_:BindToRenderStep('FTLionPush', Enum.RenderPriority.Character.Value + 5, function()
+				hum:Move(dir, false)
+			end)
+		end)
+		local t0, best = os.clock(), 0
+		local stopAt = (cells - 1) * CELL + CELL * 0.5
+		while os.clock() - t0 < 2.5 do
+			local m = (flat(L.part.Position) - flat(start)):Dot(dir)
+			if m >= stopAt then
+				break
+			end
+			if m > best + 1 then
+				best, t0 = m, os.clock() -- (still going: the 2.5 s is per cell, not for the whole leg)
+			end
+			solidBody()
+			task.wait(0.05)
+		end
+		pcall(function()
+			RS_:UnbindFromRenderStep('FTLionPush')
+		end)
+		hum:Move(Vector3.zero, false)
+		local moved = (flat(L.part.Position) - flat(start)).Magnitude
+		if moved >= CELL * 0.5 and cells > 1 then
+			log(('puzzle: pushed a lion %.1f cells in one walk (wanted %d)'):format(moved / CELL, cells))
+		end
+		if moved < CELL * 0.5 then
+			pushFails[L.part] = (pushFails[L.part] or 0) + 1
+			log(('puzzle: push did not move the lion (%.1f studs, try %d)'):format(moved, pushFails[L.part]))
+		else
+			pushFails[L.part] = 0
+		end
+		task.wait(0.45) -- (the slide takes 0.4 s)
+		return true
+	end
+	-- ---- "Hold E" steps (pillars, central pillar, statues): the enabled prompt nearest the objective
+	local promptTries = {}
+	local function holdNearestPrompt(st)
+		local _, hrp = char()
+		local lv = workspace:FindFirstChild('RaidLevels')
+		if not (hrp and lv) then
+			return false
+		end
+		local target = workspace:GetAttribute('DungeonTarget')
+		local from = typeof(target) == 'Vector3' and target or hrp.Position
+		local bestP, bestD
+		for _, d in ipairs(lv:GetDescendants()) do
+			if d:IsA('ProximityPrompt') and d.Enabled and d.Name ~= 'DungeonLion' then
+				local pp = d.Parent and posOf(d.Parent)
+				if pp then
+					local dd = (pp - from).Magnitude + (promptTries[d] or 0) * 15
+					if not bestD or dd < bestD then
+						bestP, bestD = d, dd
+					end
+				end
+			end
+		end
+		if not bestP then
+			return false
+		end
+		local label = tostring(bestP.ObjectText ~= '' and bestP.ObjectText or bestP.Parent.Name)
+		local pp = posOf(bestP.Parent)
+		local dist = (pp - hrp.Position).Magnitude
+		local reach = math.max(4, (tonumber(bestP.MaxActivationDistance) or 10) - 3)
+		if dist > reach then
+			setStatus(('dungeon: %s - going to %s (%d studs)'):format(tostring(st.Title), label, dist))
+			local away = flat(hrp.Position - pp)
+			away = away.Magnitude > 0.1 and away.Unit or Vector3.new(1, 0, 0)
+			pcall(tweenTo, CFrame.new(pp + away * math.min(reach - 1, 5) + Vector3.new(0, 2, 0)))
+			return true
+		end
+		setStatus(('dungeon: %s - holding E at %s'):format(tostring(st.Title), label))
+		promptTries[bestP] = (promptTries[bestP] or 0) + 1
+		if promptTries[bestP] == 1 then
+			log(('hold E: %s action=%s hold=%.1f'):format(bestP:GetFullName(), tostring(bestP.ActionText), tonumber(bestP.HoldDuration) or -1))
+		end
+		local ok = false
+		if fireproximityprompt then
+			ok = pcall(fireproximityprompt, bestP)
+		end
+		if not ok then
+			pcall(function()
+				bestP:InputHoldBegin()
+				task.wait((tonumber(bestP.HoldDuration) or 0) + 0.2)
+				bestP:InputHoldEnd()
+			end)
+		end
+		task.wait(0.8)
+		return true
+	end
+	local rockScan
+	-- (v339) "there's also some stuff to mine somewhere": log every rock in the run once (name, ore
+	-- attributes, where), so it can be added to the run once it is known what and where it is
+	local rocksSeen, rockScanAt = {}, 0
+	rockScan = function()
+		if os.clock() < rockScanAt then
+			return
+		end
+		rockScanAt = os.clock() + 5
+		local rf = workspace:FindFirstChild('Rocks')
+		local found = {}
+		for _, zone in ipairs(rf and rf:GetChildren() or {}) do
+			for _, sp in ipairs(zone:GetChildren()) do
+				local m = sp:IsA('Model') and sp or sp:FindFirstChildWhichIsA('Model')
+				if m then
+					found[#found + 1] = m
+				end
+			end
+		end
+		for _, r in ipairs(found) do
+			if not rocksSeen[r] then
+				rocksSeen[r] = true
+				local attrs = {}
+				for k, v in pairs(r:GetAttributes()) do
+					attrs[#attrs + 1] = k .. '=' .. tostring(v)
+				end
+				log(('rock: %s at %s %s'):format(r:GetFullName(), tostring(posOf(r)), table.concat(attrs, ' ')))
+			end
+		end
+	end
+	local mineDone, mineStart, lastRunKey = {}, {}, nil
+	local mineRec = {}
+	local bossLogAt
+	local bossRecover = false
+	function DungeonPlay.step()
+		if not settings.autoDungeonPlay or not workspace:GetAttribute('DungeonRun') then
+			return false
+		end
+		watch()
+		local name, n, st = stepInfo()
+		local runKey = tostring(workspace:GetAttribute('DungeonRun')) .. tostring(game.JobId)
+		if runKey ~= lastRunKey then
+			lastRunKey, mineDone, mineStart, mineRec = runKey, {}, {}, {}
+		end
+		local kind = st and st.Type or '?'
+		local _, hrp = char()
+		if not hrp then
+			return false
+		end
+		QS.wantMobs = true
+		local mobs = mobList()
+		-- (fights are started "forced": fightOnce on its own refuses here when Auto kill mobs is off,
+		-- as the dungeon shares the raid place - that was the bot standing still saying "fighting")
+		-- (v339, asked for: "focus on the objectives rather than mobs, cuz mobs keep spawning". Mobs are
+		-- only fought when the step needs kills - no objective open - in the boss step, or under 35% hp
+		-- (fightOnce then backs off and heals).)
+		local _, _, humD = char()
+		local hpFrac = humD and humD.MaxHealth > 0 and humD.Health / humD.MaxHealth or 1
+		if kind == 'EclipseBoss' and os.clock() > (bossLogAt or 0) then
+			bossLogAt = os.clock() + 3
+			local m1 = mobs[1]
+			log(('boss: %s | nearest %s d=%s hp=%s | me hp %.0f y %.0f'):format(tostring(G.FTStatus), m1 and m1.m.Name or 'none', m1 and ('%.0f'):format(m1.d) or '-',
+				m1 and ('%.0f'):format(m1.h.Health) or '-', humD and humD.Health or -1, hrp.Position.Y))
+		end
+		-- (v346, asked for: fix the boss deaths. NickB925 died twice in the Aurel / Selun duo: with Retreat
+		-- at 0% and Attack only it traded hits until it dropped, knocked 30 studs back and running in again.
+		-- The user's settings stay as they are; here, in the boss step only: under 40% it backs off to the
+		-- far side of the arena from the nearest boss and keeps away until it is back at 80%.)
+		if kind == 'EclipseBoss' and humD then
+			if hpFrac < 0.4 then
+				bossRecover = true
+			elseif hpFrac >= 0.8 then
+				bossRecover = false
+			end
+			if bossRecover then
+				local center = typeof(target) == 'Vector3' and target or hrp.Position
+				local near = mobs[1]
+				if near and near.d < 45 then
+					local away = flat(center - near.r.Position)
+					away = away.Magnitude > 1 and away.Unit or flat(hrp.Position - near.r.Position).Unit
+					local rpB = RaycastParams.new()
+					rpB.FilterType = Enum.RaycastFilterType.Exclude
+					rpB.FilterDescendantsInstances = { LocalPlayer.Character, workspace:FindFirstChild('Living') }
+					local spot
+					for _, rad in ipairs({ 50, 38, 26 }) do
+						for _, ang in ipairs({ 0, 35, -35, 70, -70 }) do
+							local a = math.rad(ang)
+							local dir = Vector3.new(away.X * math.cos(a) - away.Z * math.sin(a), 0, away.X * math.sin(a) + away.Z * math.cos(a))
+							local p0 = center + dir * rad
+							local hit = workspace:Raycast(p0 + Vector3.new(0, 25, 0), Vector3.new(0, -60, 0), rpB)
+							if hit and (p0 - near.r.Position).Magnitude > 35 then
+								spot = hit.Position + Vector3.new(0, 3, 0)
+								break
+							end
+						end
+						if spot then
+							break
+						end
+					end
+					if spot then
+						setStatus(('dungeon: boss - backing off to heal (%.0f%%, back in at 80%%)'):format(hpFrac * 100))
+						pcall(tweenTo, CFrame.new(spot), { noHop = true })
+						return true
+					end
+				end
+				setStatus(('dungeon: boss - healing (%.0f%%, back in at 80%%)'):format(hpFrac * 100))
+				task.wait(0.3)
+				return true
+			end
+		end
+		if mobs[1] and (kind == 'EclipseBoss' or (hpFrac < 0.35 and mobs[1].d < 40)) then
+			fightOnce(mobs[1])
+			return true
+		end
+		rockScan()
+		local target = workspace:GetAttribute('DungeonTarget')
+		local goal = tonumber(workspace:GetAttribute('DungeonGoal'))
+		if kind == 'StatuePuzzle' and goal == 4 then
+			local ok, why = solvePuzzle()
+			if not ok then
+				setStatus('dungeon: lion puzzle - ' .. tostring(why))
+				task.wait(0.5)
+			end
+			return true
+		end
+		if kind == 'PillarCharge' or kind == 'PillarCore' or kind == 'Activate' then
+			if holdNearestPrompt(st) then
+				return true
+			end
+		end
+		-- (v341, asked for: mine the temple rocks before the boss. 12 spawn at the arena entrance - Moon
+		-- Stone 13,500 hp, Eclipse Rock 19,500 hp, 550+ damage a hit on Normal. Done on the walk into
+		-- the arena (a Go step, rocks within 300 studs), with the normal miner pointed at the run's zone.)
+		if kind == 'Go' and not mineDone[name] then
+			local rf = workspace:FindFirstChild('Rocks')
+			local zone = rf and rf:FindFirstChild(name)
+			local left = 0
+			for _, sp in ipairs(zone and zone:GetChildren() or {}) do
+				local m = sp:FindFirstChildWhichIsA('Model')
+				local hb = m and m:FindFirstChild('Hitbox')
+				if hb and (tonumber(m:GetAttribute('Health')) or 0) > 0 and typeof(workspace:GetAttribute('DungeonTarget')) == 'Vector3'
+					and (hb.Position - workspace:GetAttribute('DungeonTarget')).Magnitude < 400 then -- (v342: near the objective - the bot glides past them in one go)
+					left += 1
+				end
+			end
+			if left > 0 then
+				mineStart[name] = mineStart[name] or os.clock()
+				if not mineRec[name] then
+					-- (v347, asked for: record what the miner does on the temple rocks - every 2 s while mining)
+					mineRec[name] = true
+					task.spawn(function()
+						local t0 = os.clock()
+						while alive and not mineDone[name] and os.clock() - t0 < 330 and workspace:GetAttribute('DungeonRun') do
+							pcall(function()
+								local c, h = char()
+								local held = c and c:FindFirstChildWhichIsA('Tool')
+								local cur = G.FTMineCur
+								local rk = '-'
+								if cur and cur.m and cur.hb and h then
+									rk = ('%s hp=%s d=%.1f dy=%.1f size=%.0f alive=%s'):format(cur.m.Name, tostring(cur.m:GetAttribute('Health')),
+										((h.Position - cur.hb.Position) * Vector3.new(1, 0, 1)).Magnitude, h.Position.Y - cur.hb.Position.Y,
+										math.max(cur.hb.Size.X, cur.hb.Size.Z), tostring(cur.m.Parent ~= nil))
+								end
+								local stS = c and c:FindFirstChild('Status')
+								local sts = {}
+								for _, x in ipairs(stS and stS:GetChildren() or {}) do sts[#sts + 1] = x.Name end
+								log(('minerec: held=%s | rock %s | status [%s] | me %s | ui %s'):format(held and held.Name or 'none', rk, table.concat(sts, ','),
+									h and tostring(Vector3.new(math.floor(h.Position.X), math.floor(h.Position.Y), math.floor(h.Position.Z))) or '-', tostring(G.FTStatus)))
+							end)
+							task.wait(2)
+						end
+					end)
+				end
+				if os.clock() - mineStart[name] > 300 then
+					mineDone[name] = true
+					log('mining: 5 min on the temple rocks - moving on to the boss')
+				else
+					-- (v343: mobs ignored while mining here - measured: 5 min of "clearing mobs near the rock" and
+					-- not one rock, they keep spawning at the arena entrance)
+					G.FTMineZoneOverride, G.FTMineIgnoreMobs = name, true
+					local okM, res = pcall(mineOnce)
+					G.FTMineZoneOverride, G.FTMineIgnoreMobs = nil, nil
+					if okM and res then
+						setStatus(('dungeon: mining the temple rocks (%d left)'):format(left))
+						return true
+					end
+					mineDone[name] = true -- (none it can mine: too strong for the pickaxe, or no pickaxe)
+					log('mining: stopped - ' .. tostring(G.FTStatus))
+				end
+			elseif mineStart[name] then
+				mineDone[name] = true
+				log(('mining: all temple rocks done in %.0f s'):format(os.clock() - mineStart[name]))
+			end
+		end
+		if typeof(target) == 'Vector3' and (kind == 'Go' or kind == 'Escape') then
+			local d = (target - hrp.Position).Magnitude
+			if d > 10 then
+				setStatus(('dungeon: %s - walking to %s (%d studs)'):format(tostring(st and st.Title), tostring(st and st.Way or 'the marker'), d))
+				pcall(tweenTo, CFrame.new(target + Vector3.new(0, 3, 0)))
+				return true
+			end
+		end
+		-- no objective to do right now: the step wants kills (or we wait at the marker)
+		if mobs[1] then
+			fightOnce(mobs[1])
+			return true
+		end
+		if typeof(target) == 'Vector3' then
+			local d = (target - hrp.Position).Magnitude
+			if d > 10 then
+				setStatus(('dungeon: %s - walking to %s (%d studs)'):format(tostring(st and st.Title), tostring(st and st.Way or 'the marker'), d))
+				pcall(tweenTo, CFrame.new(target + Vector3.new(0, 3, 0)))
+				return true
+			end
+		end
+		setStatus(('dungeon: step %d %s (%s) - waiting'):format(n, tostring(st and st.Title or '?'), kind))
+		task.wait(0.5)
+		return true
+	end
+end)()
+
 local function mainLoop(myGen)
 	while alive and G.SB2ForgeToolsToken == token and loopGen == myGen do
 		local ok, err = pcall(function()
@@ -13078,6 +13902,9 @@ local function mainLoop(myGen)
 			if FC and FC.ForgeActive and not settings.autoForge and not questForgeType() then
 				setStatus('forge open')
 				task.wait(0.5)
+				return
+			end
+			if workspace:GetAttribute('DungeonRun') and settings.autoDungeonPlay and DungeonPlay.step() then
 				return
 			end
 			if game.PlaceId == 84980181568016 and workspace:GetAttribute('RaidRunStartedAt') and workspace:GetAttribute('AbyssRun') ~= true then
@@ -13673,7 +14500,7 @@ G.SB2ForgeToolsUnload = function(fromWindow)
 		LocalPlayer.Character:FindFirstChildOfClass('Humanoid'):SetStateEnabled(Enum.HumanoidStateType.Climbing, true)
 	end)
 	alive = false
-	G.FTNet = nil -- the ping watchdog's hook passes everything through again
+	G.FTNet = nil -- (an old ping watchdog hook from before v337 passes everything through when this is nil)
 	G.SB2ForgeToolsToken = nil
 	G.SB2ForgeToolsLoaded = nil
 	G.SB2ForgeToolsUnload = nil
