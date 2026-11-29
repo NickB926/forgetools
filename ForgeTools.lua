@@ -11442,7 +11442,7 @@ pcall(function()
 end)
 -- (v344) toggles that stay as you left them across loads. Auto play dungeon only acts inside a run,
 -- and the carry-over on the teleport into the temple was seen failing (the bot stood in the run).
-local STICKY = { autoDungeonPlay = true, useSkills = true, dungeonMineForever = true }
+local STICKY = { autoDungeonPlay = true, useSkills = true, dungeonMineForever = true, dungeonAutoRetry = true, dungeonNoMining = true }
 local function bindToggle(box, idx, key, text, tip)
 	toggleKeys[key] = true
 	settings[key] = resume[key] == true or (STICKY[key] and settings[key .. 'Sticky'] == true) or false
@@ -12134,6 +12134,54 @@ do
 	end)
 	bindToggle(UI.dungeon, 'FTAutoDungeonPlay', 'autoDungeonPlay', 'Auto play dungeon', 'Inside a dungeon: fights the mobs, walks to each objective, solves the lion puzzle and holds E at the pillars and statues. What it meets is logged to forgetools_dungeonlog.txt.')
 	bindToggle(UI.dungeon, 'FTDungeonMineForever', 'dungeonMineForever', 'Dungeon: mine ores forever', 'Inside a dungeon: plays the steps up to the temple rocks before the boss, then stays there mining them for as long as the run lasts, waiting at the rocks for them to come back. It never moves on to the boss. Works with or without Auto play dungeon.')
+	bindToggle(UI.dungeon, 'FTDungeonNoMining', 'dungeonNoMining', "Dungeon: don't mine", 'On: walks straight past the temple rocks to the boss, no mining at all. Off: mines them for up to 5 minutes first. (Dungeon: mine ores forever still mines when it is on.)')
+	bindToggle(UI.dungeon, 'FTDungeonAutoRetry', 'dungeonAutoRetry', 'Auto retry dungeon', 'When a dungeon run ends, presses Retry on the end screen (the same vote as the button) so the next run starts straight away. Dungeons only, never raids or the Abyss; skipped when the game greys the button out (no ticket, already voted).')
+	do
+		-- (v354, asked for: "make it auto retry too") the end screen's Retry = RaidService:Vote("Retry")
+		local lastVote = 0
+		local voted = false -- (one vote per end screen: a second press could take the vote back)
+		task.spawn(function()
+			while alive do
+				task.wait(1)
+				if settings.dungeonAutoRetry and workspace:GetAttribute('DungeonRun') and workspace:GetAttribute('AbyssRun') ~= true and os.clock() - lastVote > 4 then
+					pcall(function()
+						local seen = false
+						for _, d in ipairs(LocalPlayer.PlayerGui:GetDescendants()) do
+							if d.Name == 'Retry' and d:IsA('GuiObject') and d.Visible then
+								seen = true
+							end
+							if not voted and d.Name == 'Retry' and d:IsA('GuiObject') and d.Visible and d.Interactable ~= false then
+								local shown, a = true, d.Parent
+								while a and a ~= LocalPlayer.PlayerGui do
+									if (a:IsA('GuiObject') and not a.Visible) or (a:IsA('ScreenGui') and not a.Enabled) then
+										shown = false
+										break
+									end
+									a = a.Parent
+								end
+								local lbl = d:FindFirstChild('Title', true)
+								local txt = lbl and lbl:IsA('TextLabel') and lbl.Text or ''
+								if shown and txt:find('Retry') then
+									lastVote = os.clock()
+									voted = true
+									local svc = service('RaidService')
+									if svc then
+										svc:Vote('Retry')
+										statusLog[#statusLog + 1] = os.date('%H:%M:%S ') .. 'dungeon over - voted Retry'
+										setStatus('dungeon over - voted Retry')
+									end
+									break
+								end
+							end
+						end
+						if not seen then
+							voted = false
+						end
+					end)
+				end
+			end
+		end)
+	end
 	bindToggle(UI.dungeon, 'FTAutoDungeon', 'autoDungeon', 'Auto start dungeon', 'Starts the dungeon above (solo, on the difficulty picked) whenever you are on an island and not in a dungeon, the Abyss or a raid. Waits while Auto Abyss or Auto raid is on.')
 	UI.dungeon:AddButton('Start the dungeon once now', function()
 		lastTry, fails = -1e9, 0
@@ -13897,7 +13945,18 @@ local DungeonPlay = {}
 		-- 1) a lion on a tile that still needs turning: press E on it
 		for _, L in ipairs(lions) do
 			if lionOnTile(L) and not lionDone(L) then
-				walkTo(besideLion(L, hrp), lions, U, V, L)
+				-- (v354, asked for: "every rotation it tries to move it again even though it's in the right
+				-- spot": it walked up against the lion before every turn press, and the bump could shove it off
+				-- its tile. Turn from where we stand when in reach; otherwise stop at a distance, not beside it.)
+				local reachT = math.max(4, (tonumber(L.prompt.MaxActivationDistance) or 10) - 1.5)
+				local lp0 = flat(L.part.Position)
+				local me0 = flat(hrp.Position)
+				if (L.part.Position - hrp.Position).Magnitude > reachT then
+					local away = me0 - lp0
+					away = away.Magnitude > 0.1 and away.Unit or U
+					local spot = lp0 + away * math.max(lionRadius(L) + 3, math.min(reachT - 1.5, 7))
+					walkTo(Vector3.new(spot.X, hrp.Position.Y, spot.Z), lions, U, V, nil)
+				end
 				setStatus('dungeon: lion puzzle - turning a lion (E)')
 				if fireproximityprompt then
 					pcall(fireproximityprompt, L.prompt)
@@ -14144,13 +14203,24 @@ local DungeonPlay = {}
 		local label = tostring(bestP.ObjectText ~= '' and bestP.ObjectText or bestP.Parent.Name)
 		local pp = posOf(bestP.Parent)
 		local dist = (pp - hrp.Position).Magnitude
-		local reach = math.max(4, (tonumber(bestP.MaxActivationDistance) or 10) - 3)
+		-- (v354, asked for: "it sits there for a good 15 seconds ... moves itself twice". The statue prompts
+		-- reach 22 studs and the hold goes through at once; the time was walking right up to 5 studs, often in
+		-- two hops. Now: the move stops the moment we are in reach, and the hold follows in the same turn.)
+		local reach = math.max(4, (tonumber(bestP.MaxActivationDistance) or 10) - 2)
 		if dist > reach then
 			setStatus(('dungeon: %s - going to %s (%d studs)'):format(tostring(st.Title), label, dist))
 			local away = flat(hrp.Position - pp)
 			away = away.Magnitude > 0.1 and away.Unit or Vector3.new(1, 0, 0)
-			pcall(tweenTo, CFrame.new(pp + away * math.min(reach - 1, 5) + Vector3.new(0, 2, 0)))
-			return true
+			local function inReach()
+				local _, h2 = char()
+				return h2 ~= nil and (posOf(bestP.Parent) - h2.Position).Magnitude <= reach
+			end
+			pcall(tweenTo, CFrame.new(pp + away * math.min(reach - 2, 8) + Vector3.new(0, 2, 0)), { abort = inReach })
+			pcall(stopTween)
+			_, hrp = char()
+			if not (hrp and inReach()) then
+				return true
+			end
 		end
 		setStatus(('dungeon: %s - holding E at %s'):format(tostring(st.Title), label))
 		promptTries[bestP] = (promptTries[bestP] or 0) + 1
@@ -14168,7 +14238,7 @@ local DungeonPlay = {}
 				bestP:InputHoldEnd()
 			end)
 		end
-		task.wait(0.8)
+		task.wait(0.3)
 		return true
 	end
 	local rockScan
@@ -14217,12 +14287,16 @@ local DungeonPlay = {}
 		end
 		local kind = st and st.Type or '?'
 		G.FTDungeonBoss = kind == 'EclipseBoss'
+		local function humD0Alive()
+			local _, _, h0 = char()
+			return h0 and h0.Health > 0
+		end
 		local _, hrp = char()
 		if not hrp then
 			return false
 		end
-		if G.FTSkyHold and kind ~= 'EclipseBoss' then
-			-- (the boss fight ended while we were up healing: come down)
+		if G.FTSkyHold and not humD0Alive() then
+			-- (died while up: drop the hold)
 			local back = G.FTSkyHold.back
 			G.FTSkyHold = nil
 			hrp.Anchored = false
@@ -14257,7 +14331,9 @@ local DungeonPlay = {}
 		-- at 0% and Attack only it traded hits until it dropped, knocked 30 studs back and running in again.
 		-- The user's settings stay as they are; here, in the boss step only: under 40% it backs off to the
 		-- far side of the arena from the nearest boss and keeps away until it is back at 80%.)
-		if kind == 'EclipseBoss' and humD then
+		-- (v354: the low-health heal-up is for every dungeon step, not just the boss - seen live: at 7% in
+		-- the lion puzzle room it stood trading hits with skeletons and spiders, "stuck doing whatever this is")
+		if humD then
 			if hpFrac < 0.4 then
 				bossRecover = true
 			elseif hpFrac >= 0.8 then
@@ -14270,12 +14346,12 @@ local DungeonPlay = {}
 					G.FTSkyHold = { back = hrp.Position }
 					pcall(stopTween)
 					hrp.AssemblyLinearVelocity = Vector3.zero
-					hrp.CFrame = CFrame.new(hrp.Position + Vector3.new(0, 100, 0))
+					hrp.CFrame = CFrame.new(hrp.Position + Vector3.new(0, 400, 0)) -- (v354: 100 was not enough - the Moon Boss still hit us up there, "go higher")
 					hrp.Anchored = true
 					log(('boss: low health (%.0f%%) - up in the air to heal'):format(hpFrac * 100))
 				end
 				hrp.Anchored = true
-				setStatus(('dungeon: boss - healing high up (%.0f%%, back down at 80%%)'):format(hpFrac * 100))
+				setStatus(('dungeon: low health - healing high up (%.0f%%, back down at 80%%)'):format(hpFrac * 100))
 				task.wait(0.3)
 				return true
 			elseif G.FTSkyHold then
@@ -14287,7 +14363,7 @@ local DungeonPlay = {}
 				log(('boss: healed to %.0f%% - back down'):format(hpFrac * 100))
 			end
 		end
-		if mobs[1] and (kind == 'EclipseBoss' or (hpFrac < 0.35 and mobs[1].d < 40)) then
+		if mobs[1] and kind == 'EclipseBoss' then
 			fightOnce(mobs[1])
 			return true
 		end
@@ -14315,6 +14391,12 @@ local DungeonPlay = {}
 		local target = workspace:GetAttribute('DungeonTarget')
 		local goal = tonumber(workspace:GetAttribute('DungeonGoal'))
 		if kind == 'StatuePuzzle' and goal == 4 then
+			-- (v354, asked for: "attack these mobs as it goes, only the push puzzle" - skeletons and spiders
+			-- chip at us between pushes. Within 15 studs: fight it first, then back to the lions.)
+			if mobs[1] and mobs[1].d < 15 then
+				fightOnce(mobs[1])
+				return true
+			end
 			local ok, why = solvePuzzle()
 			if not ok then
 				setStatus('dungeon: lion puzzle - ' .. tostring(why))
@@ -14333,7 +14415,7 @@ local DungeonPlay = {}
 		-- (v354, asked for: "mines the ores there infinitely") Dungeon: mine ores forever = no 5-minute cap,
 		-- and once every rock is down it waits at them for the respawn instead of going on to the boss.
 		local forever = settings.dungeonMineForever == true
-		if kind == 'Go' and (forever or not mineDone[name]) then
+		if kind == 'Go' and (forever or (not settings.dungeonNoMining and not mineDone[name])) then
 			local rf = workspace:FindFirstChild('Rocks')
 			local zone = rf and rf:FindFirstChild(name)
 			local left = 0
