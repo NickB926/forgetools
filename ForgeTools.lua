@@ -8,7 +8,7 @@
 	Needs workspace/PlayerTools/AtaraxiaLibrary.lua. Autoload: autoexec/03_forgetools.lua.
 ]]
 
-local BUILD = 'forge-tools-v348'
+local BUILD = 'forge-tools-v354'
 local G = getgenv()
 local compile = loadstring or load
 -- (v328) load trace: every startup step and, for the first 2 minutes, memory every 0.5 s go to
@@ -208,6 +208,11 @@ local function combatStyle()
 	local cs = STYLE_BASE[settings.combatStyle] or settings.combatStyle
 	if G.FTBossFight and cs == 'Attack only' then
 		return 'Block / parry'
+	end
+	-- (v354, asked for: "dodge these" - the Eclipse bosses' red line / crescent markers. Attack only never
+	-- dodges; in the dungeon boss fight it is fought as Hit & run instead, which steps out of them.)
+	if G.FTDungeonBoss and cs == 'Attack only' and workspace:GetAttribute('DungeonRun') then
+		return 'Hit & run'
 	end
 	-- (v252, asked for: "crowd mode". Measured in the Abyss with 8-10 mobs around: 2.5 attack shines
 	-- a second, 167 of 394 block presses refused, 61 hits in 75 s. A block cannot cover hits that
@@ -4109,6 +4114,21 @@ local function forgeOnce()
 	-- screen back on ore select by then (no need to sit there 6 seconds to find out).
 	local meltBack = false
 	task.spawn(function()
+		-- (v354) A golem's Pour step calls Golems:GetResult, which requires game modules; from the
+		-- script's own raised thread that require fails and the forge sits on Pour forever. The
+		-- game's later steps run in timers started from this thread, so drop it to a game script's level.
+		if itemType == 'Golem' then
+			pcall(function()
+				local setid = setthreadidentity or set_thread_identity
+				if setid then
+					setid(2)
+				end
+				-- (the golem minigames have the game's own AutoPlay: it fills/hammers to each target band)
+				if FC.Minigames and FC.Minigames.GolemMinigame then
+					FC.Minigames.GolemMinigame.AutoPlay = true
+				end
+			end)
+		end
 		pcall(function()
 			FC:ChangeSequence('Melt')
 		end)
@@ -4242,6 +4262,9 @@ function Threat.keyIs(key)
 	if combatStyle() == 'Attack only' then
 		return false
 	end
+	if G.FTDungeonBoss and workspace:GetAttribute('DungeonRun') then
+		return true -- (every boss marker is dodged, whatever one hit measured)
+	end
 	if settings.dodgeWhat == 'Everything' or Threat.pressure then
 		return true
 	end
@@ -4258,6 +4281,9 @@ end
 function Threat.is(m)
 	if combatStyle() == 'Attack only' then
 		return false
+	end
+	if G.FTDungeonBoss and workspace:GetAttribute('DungeonRun') then
+		return true
 	end
 	if settings.dodgeWhat == 'Everything' or Threat.pressure then
 		return true
@@ -6652,6 +6678,52 @@ local function weaponCombat()
 	return type(combat) == 'table' and combat or nil
 end
 
+-- (v351, asked for: use the weapon skills in combat) A weapon skill sits on Z (slot A) and X (slot B,
+-- unlocked later in Weapon Mastery). The game's own controller (UIController.Modules.WeaponSkills)
+-- does what the key does: :Begin(slot) on press, :Release(slot) on let-go. It is ready when the
+-- player attribute SkillReadyAt_<slot> is in the past (server time). Used whenever a slot is ready
+-- and the mob is inside the skill's reach (Telegraph length / radius), facing the mob first.
+-- (a global, not a local: the main chunk is at Luau's 200-local limit)
+G.FTSkillTry = function(target, hrp)
+	if not settings.useSkills or os.clock() < (G.FTSkillBusy or 0) or not (target and target.r and target.r.Parent and hrp) then
+		return false
+	end
+	local W
+	pcall(function()
+		W = controller('UIController').Modules.WeaponSkills
+	end)
+	if not (W and W.Holding and type(W.Loadout) == 'table') then
+		return false
+	end
+	for _, slot in ipairs({ 'A', 'B' }) do
+		local sk = W.Loadout[slot]
+		local ready = LocalPlayer:GetAttribute('SkillReadyAt_' .. slot)
+		if type(sk) == 'table' and (not ready or ready <= workspace:GetServerTimeNow()) then
+			local tg = type(sk.Telegraph) == 'table' and sk.Telegraph or {}
+			local reach = tonumber(tg.Length) or tonumber(tg.Radius) or tonumber(tg.Width) or 10
+			local flat = (target.r.Position - hrp.Position) * Vector3.new(1, 0, 1)
+			if flat.Magnitude <= reach + 3 then
+				if flat.Magnitude > 0.5 then
+					hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + flat)
+				end
+				local okB = pcall(W.Begin, W, slot)
+				-- (a charge / rush skill wants holding; a plain one goes off on the press)
+				local hold = 0.05
+				if type(sk.Charge) == 'table' then
+					hold = math.clamp(tonumber(sk.Charge.Time) or tonumber(sk.Charge.Max) or 0.6, 0.05, 1.5)
+				elseif type(sk.Rush) == 'table' then
+					hold = math.clamp(tonumber(sk.Rush.MaxHold) or 1, 0.05, 1.5)
+				end
+				task.wait(hold)
+				pcall(W.Release, W, slot)
+				G.FTSkillBusy = os.clock() + math.max(0.3, (tonumber(sk.Duration) or 1) * 0.6)
+				G.FTSkillUses = (G.FTSkillUses or 0) + (okB and 1 or 0)
+				return okB
+			end
+		end
+	end
+	return false
+end
 local function fightOnce(forced)
 	local function allowed()
 		-- (v320: in a raid, Auto kill mobs switched off ends the fight at once - a fight already under
@@ -6965,6 +7037,10 @@ local function fightOnce(forced)
 		end
 		local _, h = char()
 		if not h or (h.Position - target.r.Position).Magnitude > 45 then
+			return
+		end
+		if G.FTSkillTry and G.FTSkillTry(target, h) then
+			nextSwingAt = os.clock() + 0.3
 			return
 		end
 		local combat = weaponCombat()
@@ -7660,6 +7736,14 @@ do
 			return true
 		end
 		return tweenTo(CFrame.new(pos + Vector3.new(0, 1, 5)))
+	end
+	-- (v350: for the accessory upgrades, which the game only takes within 30 studs of the Runemaker)
+	G.FTGoToNpc = function(name)
+		local m = npcModel(name)
+		if not m then
+			return false
+		end
+		return goTo(m) and true or false
 	end
 
 	local function eligible(id)
@@ -10388,6 +10472,35 @@ do
 		-- the 11:40 fight played the whole cutscene. Now the screen is watched for as long as it is up and
 		-- the button pressed whenever it is showing.)
 		local watching = setmetatable({}, { __mode = 'k' })
+		-- (v349, asked for: "auto skip more cutscenes" - the dungeon's cutscenes have their own Skip
+		-- button, not on the BossCutscene screen. Any screen showing a button named or labelled Skip.)
+		local function isSkip(x)
+			if x.Name == 'Skip' then
+				return true
+			end
+			return (x:IsA('TextButton') or x:IsA('TextLabel')) and string.lower((tostring(x.Text):gsub('<[^>]->', ''):gsub('%s', ''))) == 'skip'
+		end
+		local function skipButton(x)
+			if not isSkip(x) then
+				return nil
+			end
+			if x:IsA('GuiButton') then
+				return x
+			end
+			return x:FindFirstAncestorWhichIsA('GuiButton')
+		end
+		local function findSkip(gui)
+			local direct = gui:FindFirstChild('Skip', true)
+			if direct and direct:IsA('GuiButton') then
+				return direct
+			end
+			for _, x in ipairs(gui:GetDescendants()) do
+				local b = (x:IsA('GuiButton') or x:IsA('TextLabel')) and skipButton(x)
+				if b then
+					return b
+				end
+			end
+		end
 		local function watchCutscene(gui)
 			if watching[gui] then
 				return
@@ -10395,8 +10508,30 @@ do
 			watching[gui] = true
 			task.spawn(function()
 				local t0, presses, wasShown = os.clock(), 0, false
+				if gui.Name == 'DungeonCutsceneSkip' then
+					-- (v352, "no skip?": 41 presses on its button and the 17 s cutscene played anyway. The
+					-- button only sends RaidService:SkipCutscene() once - a skip vote. Sent straight.)
+					task.spawn(function()
+						for _ = 1, 3 do
+							if not gui.Parent then
+								break
+							end
+							pcall(function()
+								local r = service('RaidService'):SkipCutscene()
+								if type(r) == 'table' and r.await then
+									r:await()
+								end
+							end)
+							presses += 1
+							task.wait(1.5)
+						end
+					end)
+				end
+				local btn
 				while alive and gui.Parent and os.clock() - t0 < 60 do
-					local btn = gui:FindFirstChild('Skip', true)
+					if not (btn and btn.Parent and btn:IsDescendantOf(gui)) then
+						btn = findSkip(gui)
+					end
 					local shown = btn ~= nil and btn:IsA('GuiButton') and btn.Visible
 					if shown then
 						local q = btn.Parent
@@ -10424,8 +10559,8 @@ do
 				end
 				watching[gui] = nil
 				G.FTCutsceneSkips = (G.FTCutsceneSkips or 0) + 1
-				statusLog[#statusLog + 1] = os.date('%H:%M:%S ') .. ('boss: cutscene %s after %.0f s (%d skip presses%s)'):format(
-					gui.Parent and 'still up' or 'gone', os.clock() - t0, presses, wasShown and '' or ', Skip button never showed')
+				statusLog[#statusLog + 1] = os.date('%H:%M:%S ') .. ('cutscene (%s) %s after %.0f s (%d skip presses%s)'):format(
+					gui.Name, gui.Parent and 'still up' or 'gone', os.clock() - t0, presses, wasShown and '' or ', Skip button never showed')
 			end)
 		end
 		G.FTCutsceneConn = pg and pg.DescendantAdded:Connect(function(d)
@@ -10435,11 +10570,29 @@ do
 			local gui = d.Name == 'BossCutscene' and d or d:FindFirstAncestor('BossCutscene')
 			if gui then
 				watchCutscene(gui)
+				return
+			end
+			if d:IsA('GuiButton') or d:IsA('TextLabel') then
+				task.defer(function()
+					-- (the text can be filled in a frame later)
+					local b = d.Parent and skipButton(d)
+					local sg = b and b:FindFirstAncestorWhichIsA('ScreenGui')
+					if sg and sg.Name:lower():find('cutscene') then -- (v352: never the forge / Abyss card / event Skip buttons)
+						watchCutscene(sg)
+					end
+				end)
 			end
 		end)
 		local now0 = pg and pg:FindFirstChild('BossCutscene')
 		if now0 then
 			watchCutscene(now0)
+		end
+		for _, x in ipairs(pg and pg:GetDescendants() or {}) do
+			local b = (x:IsA('GuiButton') or x:IsA('TextLabel')) and skipButton(x)
+			local sg = b and b:FindFirstAncestorWhichIsA('ScreenGui')
+			if sg and sg.Name:lower():find('cutscene') then
+				watchCutscene(sg)
+			end
 		end
 	end)
 	function Boss.gate()
@@ -11289,7 +11442,7 @@ pcall(function()
 end)
 -- (v344) toggles that stay as you left them across loads. Auto play dungeon only acts inside a run,
 -- and the carry-over on the teleport into the temple was seen failing (the bot stood in the run).
-local STICKY = { autoDungeonPlay = true }
+local STICKY = { autoDungeonPlay = true, useSkills = true, dungeonMineForever = true }
 local function bindToggle(box, idx, key, text, tip)
 	toggleKeys[key] = true
 	settings[key] = resume[key] == true or (STICKY[key] and settings[key .. 'Sticky'] == true) or false
@@ -11980,6 +12133,7 @@ do
 		save()
 	end)
 	bindToggle(UI.dungeon, 'FTAutoDungeonPlay', 'autoDungeonPlay', 'Auto play dungeon', 'Inside a dungeon: fights the mobs, walks to each objective, solves the lion puzzle and holds E at the pillars and statues. What it meets is logged to forgetools_dungeonlog.txt.')
+	bindToggle(UI.dungeon, 'FTDungeonMineForever', 'dungeonMineForever', 'Dungeon: mine ores forever', 'Inside a dungeon: plays the steps up to the temple rocks before the boss, then stays there mining them for as long as the run lasts, waiting at the rocks for them to come back. It never moves on to the boss. Works with or without Auto play dungeon.')
 	bindToggle(UI.dungeon, 'FTAutoDungeon', 'autoDungeon', 'Auto start dungeon', 'Starts the dungeon above (solo, on the difficulty picked) whenever you are on an island and not in a dungeon, the Abyss or a raid. Waits while Auto Abyss or Auto raid is on.')
 	UI.dungeon:AddButton('Start the dungeon once now', function()
 		lastTry, fails = -1e9, 0
@@ -11998,6 +12152,7 @@ end)
 bindToggle(UI.abyss, 'FTAutoCards', 'autoCards', 'Auto pick abyss cards', 'Picks a card for you after each floor, even when you play the Abyss yourself.')
 bindDropdown(UI.abyss, 'FTCardFocus', 'cardFocus', 'Card priority', { 'Best overall', 'Damage', 'Survival', 'Loot' }, 'Best overall: rarest card (Abyssal > Fusion > Epic > Rare > Common). Damage / Survival / Loot: that kind of card first, then rarity.')
 bindToggle(UI.defense, 'FTAutoBlock', 'autoBlock', 'Auto block (F)', 'Blocks right before a mob\'s attack lands, then goes back to swinging.')
+bindToggle(UI.defense, 'FTUseSkills', 'useSkills', 'Use weapon skills (Z / X)', 'In fights, uses your weapon skill whenever it is ready and the mob is in its reach (faces the mob first). Stays on after a reload.')
 if (tonumber(settings.parryShineLead) or 0) == 8 then
 	settings.parryShineLead = 0 -- (v190-v191 default: before the shine, which only ever gave a plain block)
 end
@@ -12634,6 +12789,278 @@ end
 bindSlider(UI.enhance, 'FTEnhanceMinChance', 'enhanceMinChance', 'Only enhance at this chance or better (%)', 0, 100, '0 = no limit: keeps trying whatever the odds. At 100 an enhance can never fail, which stops at +3.')
 bindSlider(UI.enhance, 'FTEnhanceMaxLevel', 'enhanceMaxLevel', 'Stop enhancing at +', 1, 9, 'Items already at this level are left alone.')
 bindToggle(UI.enhance, 'FTAutoEquip', 'autoEquip', 'Auto equip better gear', 'After forging, equips the item if its slot is empty or its base stats beat what you have on. Enhancement levels are ignored, so a better new piece replaces an upgraded old one.')
+-- (v349, asked for) Accessory upgrades: the worn accessories (Data.Accessories) go up one level at a
+-- time, lowest first, up to the slider level. Same call as the Runemaker's accessory page:
+-- AccessoryService:Upgrade(GUID). Costs come from the game's own Shared.AccessoryCosts.Upgrade; a
+-- failed roll keeps the level (+2% on the next try, game rule). Up to +3 every roll is 100%.
+-- Spends gold, essences and Eclipse Stones, so it only runs from the button or the toggle.
+if settings.accMaxLevel == nil then
+	settings.accMaxLevel = 3
+end
+local AccUp = { busy = false, known = {}, told = nil }
+G.FTAccUp = AccUp
+local function accUpgradeRun(manual)
+	if AccUp.busy then
+		return
+	end
+	AccUp.busy = true
+	local okRun, err = pcall(function()
+		local Svc = service('AccessoryService')
+		local Costs = require(RS.Shared.AccessoryCosts)
+		local A = require(RS.Shared.Data.Accessories)
+		if not Svc then
+			setStatus('accessories: the game service is not ready')
+			return
+		end
+		local maxLv = math.clamp(math.floor(tonumber(settings.accMaxLevel) or 3), 1, 9)
+		local wins, fails, stopWhy, travelled = 0, 0, nil, false
+		for _ = 1, 80 do
+			if not alive or (not manual and not settings.autoAccUpgrade) then
+				break
+			end
+			local d = data()
+			local acc = d and d.Accessories
+			if not acc then
+				stopWhy = 'no accessory data'
+				break
+			end
+			local pick, pickLv
+			for _, guid in pairs(acc.Equipped or {}) do
+				for _, it in pairs(acc.Items or {}) do
+					if type(it) == 'table' and it.GUID == guid then
+						local lv = math.max(tonumber(it.Upgrade) or 0, AccUp.known[guid] or 0)
+						if lv < maxLv and (not pick or lv < pickLv) then
+							pick, pickLv = it, lv
+						end
+					end
+				end
+			end
+			if not pick then
+				break
+			end
+			local probe = table.clone(pick)
+			probe.Upgrade = pickLv
+			local c = Costs.Upgrade(probe)
+			if not c then
+				AccUp.known[pick.GUID] = 9
+				continue
+			end
+			local have = {}
+			for _, m in pairs((d.Inventory or {}).Misc or {}) do
+				if type(m) == 'table' and m.Name and not m.GUID then
+					have[m.Name] = (have[m.Name] or 0) + (tonumber(m.Quantity) or 1)
+				end
+			end
+			local short
+			if (tonumber(d.Gold) or 0) < (c.Gold or 0) then
+				short = ('%d gold'):format(c.Gold)
+			end
+			if (c.Stones or 0) > 0 and (have[A.StoneName] or 0) < c.Stones then
+				short = ('%d %s (you have %d)'):format(c.Stones, tostring(A.StoneName), have[A.StoneName] or 0)
+			end
+			for _, e in ipairs(c.Essences or {}) do
+				if (have[e.Name] or 0) < (tonumber(e.Quantity) or 0) then
+					short = ('%d %s (you have %d)'):format(e.Quantity, e.Name, have[e.Name] or 0)
+				end
+			end
+			local nm = (A.Name and pcall(A.Name, pick)) and A.Name(pick) or (tostring(pick.Set) .. ' ' .. tostring(pick.Slot))
+			if short then
+				stopWhy = ('%s +%d needs %s'):format(nm, pickLv + 1, short)
+				break
+			end
+			local res
+			local okC = pcall(function()
+				res = Svc:Upgrade(pick.GUID)
+				if type(res) == 'table' and type(res.await) == 'function' then
+					local ok2, v = res:await()
+					res = ok2 and v or nil
+				end
+			end)
+			local resp = okC and type(res) == 'table' and res.Response or nil
+			if resp == 'SUCCESS' then
+				wins += 1
+				AccUp.known[pick.GUID] = pickLv + 1
+				statusLog[#statusLog + 1] = os.date('%H:%M:%S ') .. ('accessory upgraded: %s +%d (%d%%)'):format(nm, pickLv + 1, c.Chance or 0)
+			elseif resp == 'FAIL' then
+				fails += 1
+			elseif type(res) == 'table' and tostring(res.Message):lower():find('closer') then
+				-- "Get closer to the Runemaker." (the game wants us within 30 studs of it)
+				if workspace:GetAttribute('DungeonRun') then
+					stopWhy = 'in a dungeon - it needs the Runemaker, done back on the island'
+					break
+				end
+				if travelled or not G.FTGoToNpc then
+					stopWhy = 'could not get to the Runemaker'
+					break
+				end
+				travelled = true
+				setStatus('accessories: going to the Runemaker')
+				if not G.FTGoToNpc('Runemaker') then
+					stopWhy = 'no Runemaker on this island'
+					break
+				end
+				task.wait(0.5)
+			else
+				stopWhy = ('%s: %s'):format(nm, tostring(type(res) == 'table' and (res.Message or res.Response) or res))
+				break
+			end
+			setStatus(('accessories: %s +%d (%d up, %d failed)'):format(nm, AccUp.known[pick.GUID] or pickLv, wins, fails))
+			task.wait(0.6) -- (the game's cooldown is 0.5 s)
+		end
+		local msg = ('accessories: %d level%s up, %d failed%s'):format(wins, wins == 1 and '' or 's', fails, stopWhy and (' - stopped: ' .. stopWhy) or (' - all worn pieces at +' .. maxLv))
+		if manual or wins > 0 or fails > 0 or msg ~= AccUp.told then
+			AccUp.told = msg
+			setStatus(msg)
+		end
+	end)
+	AccUp.busy = false
+	if not okRun then
+		setStatus('accessories: error ' .. tostring(err))
+	end
+end
+G.FTAccUpgradeRun = accUpgradeRun
+bindToggle(UI.enhance, 'FTAutoAccUpgrade', 'autoAccUpgrade', 'Auto upgrade accessories', 'Upgrades the accessories you wear (necklace, earring, ring, belt), lowest level first, up to the level below. Spends gold, essences and Eclipse Stones. Up to +3 every try works; above that a failed try keeps the level and adds +2% to the next one.')
+bindSlider(UI.enhance, 'FTAccMaxLevel', 'accMaxLevel', 'Upgrade accessories up to +', 1, 9, '+3, +6 and +9 each unlock a sub-stat. Above +3 the chance drops (70% down to 10%) and Epic, Legendary and Mythical essences are used.')
+UI.enhance:AddButton('Upgrade accessories now', function()
+	task.spawn(accUpgradeRun, true)
+end)
+task.spawn(function()
+	while alive do
+		task.wait(10)
+		if settings.autoAccUpgrade and not AccUp.busy and not workspace:GetAttribute('DungeonRun') then
+			accUpgradeRun(false)
+		end
+	end
+end)
+-- (v349, asked for) Rune quality in the inventory, like the stash shows it: each trait's roll inside
+-- its range (0% = the lowest value it can have, 100% = the highest; checked: Mine Power 0 / 0.5 / 1
+-- read 8% / 11% / 15%). A small label on every rune the inventory draws: average, then each trait.
+do
+	local Rn
+	pcall(function()
+		Rn = require(RS.Shared.Data.Runes)
+	end)
+	local function traitQ(t)
+		local pool = Rn and Rn.TraitPool and Rn.TraitPool[t.Id]
+		local stats = pool and pool.Stats
+		local sum, n = 0, 0
+		for k, v in pairs(t) do
+			if k ~= 'Id' and k ~= 'Tier' and type(v) == 'number' then
+				local st = stats and stats[k]
+				local rng = type(st) == 'table' and st[t.Tier or 1]
+				-- (only stats that have a range: a fixed count like MineDropCount = 1 is not a roll)
+				if type(rng) == 'table' and tonumber(rng.Min) and tonumber(rng.Max) and rng.Max > rng.Min then
+					sum += math.clamp(v, 0, 1)
+					n += 1
+				end
+			end
+		end
+		return n > 0 and sum / n or nil
+	end
+	local function runeText(r)
+		local parts, sum, n = {}, 0, 0
+		for _, t in ipairs(r.Traits or {}) do
+			local q = traitQ(t)
+			if q then
+				parts[#parts + 1] = tostring(math.floor(q * 100 + 0.5))
+				sum += q
+				n += 1
+			end
+		end
+		if n == 0 then
+			return nil
+		end
+		local avg = sum / n
+		-- (v353, the user's screenshot of the storage page: just the average, like the game shows it there)
+		return ('%d%%'):format(math.floor(avg * 100 + 0.5)), avg, table.concat(parts, '/')
+	end
+	G.FTRuneQuality = runeText
+	task.spawn(function()
+		while alive do
+			task.wait(1)
+			pcall(function()
+				local d = data()
+				if not d then
+					return
+				end
+				local byGuid = {}
+				for _, it in ipairs((d.Inventory or {}).Misc or {}) do
+					if type(it) == 'table' and it.GUID and it.Traits then
+						byGuid[it.GUID] = it
+					end
+				end
+				local function gear(e)
+					for _, r in ipairs(type(e) == 'table' and type(e.Runes) == 'table' and e.Runes or {}) do
+						if type(r) == 'table' and r.GUID and r.Traits then
+							byGuid[r.GUID] = r
+						end
+					end
+				end
+				for _, e in pairs(d.Equipped or {}) do
+					gear(e)
+				end
+				for _, e in ipairs((d.Inventory or {}).Equipments or {}) do
+					gear(e)
+				end
+				-- (v353: every screen that draws runes - bag, gear, the Runemaker's rune page...)
+				local tiles = {}
+				for _, sg in ipairs(LocalPlayer.PlayerGui:GetChildren()) do
+					if sg:IsA('ScreenGui') and sg.Enabled and sg.Name ~= 'SB2PlayerTools' then
+						for _, g in ipairs(sg:GetDescendants()) do
+							if byGuid[g.Name] and g:IsA('GuiObject') then
+								tiles[#tiles + 1] = g
+							end
+						end
+					end
+				end
+				for _, g in ipairs(tiles) do
+					local r = byGuid[g.Name]
+					-- (where the game already prints its own quality number, leave it to the game)
+					local own = false
+					for _, c in ipairs(g:GetDescendants()) do
+						if c:IsA('TextLabel') and c.Name ~= 'FTRuneQ' and c.Visible and tostring(c.Text):match('^%d+%%$') then
+							own = true
+							break
+						end
+					end
+					if own then
+						local old = g:FindFirstChild('FTRuneQ')
+						if old then
+							old:Destroy()
+						end
+					else
+						local txt, avg = runeText(r)
+						local lbl = g:FindFirstChild('FTRuneQ')
+						if txt then
+							if not lbl then
+								lbl = Instance.new('TextLabel')
+								lbl.Name = 'FTRuneQ'
+								lbl.BackgroundTransparency = 1
+								lbl.BorderSizePixel = 0
+								lbl.AnchorPoint = Vector2.new(1, 1)
+								lbl.Position = UDim2.new(1, -4, 1, -2)
+								lbl.Size = UDim2.fromScale(0.5, 0.2)
+								lbl.TextScaled = true
+								lbl.TextXAlignment = Enum.TextXAlignment.Right
+								lbl.Font = Enum.Font.Fantasy
+								lbl.ZIndex = 50
+								local s = Instance.new('UIStroke')
+								s.Thickness = 1
+								s.Parent = lbl
+								lbl.Parent = g
+							end
+							lbl.Text = txt
+							-- (storage colours: yellow for low, green for high)
+							lbl.TextColor3 = Color3.fromHSV(0.14 + 0.2 * math.clamp(avg, 0, 1), 0.55, 1)
+						elseif lbl then
+							lbl:Destroy()
+						end
+					end
+				end
+			end)
+		end
+	end)
+end
 bindToggle(UI.recycle, 'FTAutoRecycle', 'autoRecycle', 'Auto recycle forged gear', 'Spare gear (the same picks as auto sell gear: never what you wear, the best item of each slot, favorited items or pickaxes) is recycled for ores instead of sold. Costs gold equal to the items\' sell price and gives back half the ores that went in. Runs before auto sell gear.')
 UI.recycle:AddLabel('Costs gold (the items\' sell price). Gives back half the ores.', true)
 UI.mobs:AddButton('Refresh lists', function()
@@ -12853,12 +13280,24 @@ function Potions.drink(name, onTheMove)
 	Potions.busy = false
 	return Potions.count(name) < q0 or Potions.left(name) > l0 + 60
 end
+-- (v354, seen live: "what is this hitreg" - with a Luck Potion II running it tried a Luck Potion I every
+-- 10 s, the game refused every one (stock 12 -> 12, timer 0 -> 0, 92 times), and each try held up the
+-- pickaxe for seconds. The game runs one potion of a kind at a time: another tier of the same kind
+-- running = do not drink this one.)
+function Potions.otherRunning(names, name)
+	for _, n2 in ipairs(names) do
+		if n2 ~= name and Potions.left(n2) > 0 then
+			return true
+		end
+	end
+	return false
+end
 function Potions.next(urgentOnly)
 	for key, names in pairs(Potions.want) do
 		if settings[key] then
 			for _, name in ipairs(names) do
 				local def = Potions.defs[name]
-				if def and Potions.count(name) > 0 and Potions.left(name) + (tonumber(def.Duration) or 300) <= (tonumber(def.MaxDuration) or 900)
+				if def and Potions.count(name) > 0 and not Potions.otherRunning(names, name) and Potions.left(name) + (tonumber(def.Duration) or 300) <= (tonumber(def.MaxDuration) or 900)
 					and (not urgentOnly or Potions.left(name) < 20) then
 					return name
 				end
@@ -12902,7 +13341,7 @@ function Potions.step()
 				local def = Potions.defs[name]
 				if def then
 					local dur, cap = tonumber(def.Duration) or 300, tonumber(def.MaxDuration) or 900
-					if Potions.count(name) > 0 and Potions.left(name) + dur <= cap and now >= (Potions.drinkAt or 0) and not Potions.busy then
+					if Potions.count(name) > 0 and not Potions.otherRunning(names, name) and Potions.left(name) + dur <= cap and now >= (Potions.drinkAt or 0) and not Potions.busy then
 						if not Potions.drink(name) then
 							Potions.drinkAt = os.clock() + 20 -- (did not go down: not again right away)
 						end
@@ -13174,7 +13613,7 @@ local DungeonPlay = {}
 			while alive do
 				task.wait(0.5)
 				local name = workspace:GetAttribute('DungeonRun')
-				if name and settings.autoDungeonPlay then
+				if name and (settings.autoDungeonPlay or settings.dungeonMineForever) then
 					local voidY = 252
 					pcall(function()
 						voidY = tonumber(DUN.HubEntry(name).VoidY) or voidY
@@ -13182,9 +13621,17 @@ local DungeonPlay = {}
 					local _, hrp, hum = char()
 					if hrp and hum and hum.Health > 0 then
 						local y = hrp.Position.Y
+						-- (v354, "why is it trying to leave when the boss spawns": the boss intro cutscene parks the
+						-- character at y -1,000,000; a real fall is never that deep in half a second. Parked: give the
+						-- game 4 s to put us back before treating it as a fall.)
+						if y < -10000 then
+							G.FTParkedAt = G.FTParkedAt or os.clock()
+						else
+							G.FTParkedAt = nil
+						end
 						if y > voidY + 5 and hum.FloorMaterial ~= Enum.Material.Air then
 							lastSafe = hrp.Position
-						elseif y < voidY - 20 then
+						elseif y < voidY - 20 and not (G.FTParkedAt and os.clock() - G.FTParkedAt < 4) then
 							local tgt = workspace:GetAttribute('DungeonTarget')
 							local to = typeof(tgt) == 'Vector3' and tgt or lastSafe
 							if to then
@@ -13573,24 +14020,78 @@ local DungeonPlay = {}
 		end
 		solidBody()
 		task.wait(0.1)
+		do
+			-- (v354, "just pushing shit for no reason": two pushes started from beside the lion instead of
+			-- behind it and shoved it sideways, 22.8 and 34.1 studs off its line. Only push from behind,
+			-- close to its centre line; otherwise walk to the spot again next turn.)
+			local off0 = flat(hrp.Position) - flat(L.part.Position)
+			local back0 = -off0:Dot(dir)
+			local lat0 = (off0 + dir * back0).Magnitude
+			if back0 < CELL * 0.3 or lat0 > CELL * 0.35 then
+				log(('puzzle: not lined up behind the lion (%.1f behind, %.1f to the side) - walking round again'):format(back0, lat0))
+				walkTo(stand, lions, U, V, L)
+				task.wait(0.2)
+				return true
+			end
+		end
 		-- (v336) walk into it like the keyboard does: Humanoid:MoveTo walks but leaves MoveDirection at
 		-- 0,0,0 (measured), and the lion stayed put with us pressed against it. Move(dir) every frame,
 		-- after the game's own controls (which would put a 0 input back), sets a real walk direction.
 		local RS_ = game:GetService('RunService')
+		-- (v354, "gotta improve the pushing": pushes stopped a cell short and it walked all the way round
+		-- again.) Steer: the walk direction leans back onto the lion's centre line, so we keep pushing
+		-- its middle instead of sliding off a corner. A stall part-way: step back and push again on the
+		-- spot (twice) instead of a whole new plan and walk.
+		local steer = dir
 		pcall(function()
 			RS_:BindToRenderStep('FTLionPush', Enum.RenderPriority.Character.Value + 5, function()
-				hum:Move(dir, false)
+				hum:Move(steer, false)
 			end)
 		end)
 		local t0, best = os.clock(), 0
 		local stopAt = (cells - 1) * CELL + CELL * 0.5
-		while os.clock() - t0 < 2.5 do
-			local m = (flat(L.part.Position) - flat(start)):Dot(dir)
+		local retries = 0
+		while true do
+			local lp_ = flat(L.part.Position)
+			local m = (lp_ - flat(start)):Dot(dir)
 			if m >= stopAt then
 				break
 			end
+			local off = flat(hrp.Position) - lp_
+			local lat = off - dir * off:Dot(dir)
+			-- (a small lean back to the centre only: never more than ~15 degrees, or we walk into its side)
+			local corr = lat * 0.35
+			if corr.Magnitude > 0.25 then
+				corr = corr.Unit * 0.25
+			end
+			if lat.Magnitude > CELL * 0.45 then
+				break -- (slid off its side: stop before it goes the wrong way)
+			end
+			local s = dir - corr
+			steer = s.Magnitude > 0.01 and s.Unit or dir
 			if m > best + 1 then
 				best, t0 = m, os.clock() -- (still going: the 2.5 s is per cell, not for the whole leg)
+			elseif os.clock() - t0 > 1.6 then
+				if retries >= 2 or m < CELL * 0.5 then
+					break
+				end
+				-- stalled part-way: back off a little, line up behind the lion's centre, push again
+				retries += 1
+				log(('puzzle: push stalled at %.1f of %d cells - backing up and pushing again'):format(m / CELL, cells))
+				local back = flat(L.part.Position) - dir * (CELL * 0.8)
+				steer = Vector3.zero
+				local tb = os.clock()
+				while os.clock() - tb < 1.2 do
+					local to = back - flat(hrp.Position)
+					if to.Magnitude < 1.2 then
+						break
+					end
+					steer = to.Unit
+					solidBody()
+					task.wait()
+				end
+				steer = dir
+				t0 = os.clock()
 			end
 			solidBody()
 			task.wait(0.05)
@@ -13601,7 +14102,10 @@ local DungeonPlay = {}
 		hum:Move(Vector3.zero, false)
 		local moved = (flat(L.part.Position) - flat(start)).Magnitude
 		if moved >= CELL * 0.5 and cells > 1 then
-			log(('puzzle: pushed a lion %.1f cells in one walk (wanted %d)'):format(moved / CELL, cells))
+			task.wait(0.45) -- (let the last slide finish before measuring)
+			local d2 = flat(L.part.Position) - flat(start)
+			local along = d2:Dot(dir)
+			log(('puzzle: pushed a lion %.1f cells in one walk (wanted %d, %.1f studs off line)'):format(along / CELL, cells, (d2 - dir * along).Magnitude))
 		end
 		if moved < CELL * 0.5 then
 			pushFails[L.part] = (pushFails[L.part] or 0) + 1
@@ -13702,7 +14206,7 @@ local DungeonPlay = {}
 	local bossLogAt
 	local bossRecover = false
 	function DungeonPlay.step()
-		if not settings.autoDungeonPlay or not workspace:GetAttribute('DungeonRun') then
+		if not (settings.autoDungeonPlay or settings.dungeonMineForever) or not workspace:GetAttribute('DungeonRun') then
 			return false
 		end
 		watch()
@@ -13712,9 +14216,27 @@ local DungeonPlay = {}
 			lastRunKey, mineDone, mineStart, mineRec = runKey, {}, {}, {}
 		end
 		local kind = st and st.Type or '?'
+		G.FTDungeonBoss = kind == 'EclipseBoss'
 		local _, hrp = char()
 		if not hrp then
 			return false
+		end
+		if G.FTSkyHold and kind ~= 'EclipseBoss' then
+			-- (the boss fight ended while we were up healing: come down)
+			local back = G.FTSkyHold.back
+			G.FTSkyHold = nil
+			hrp.Anchored = false
+			hrp.CFrame = CFrame.new(back + Vector3.new(0, 3, 0))
+		end
+		if hrp.Position.Y < -10000 then
+			G.FTParkedAt = G.FTParkedAt or os.clock()
+		end
+		if hrp.Position.Y < -10000 and os.clock() - G.FTParkedAt < 4 then
+			-- (the game has us parked for a cutscene: no gliding back from a million studs away)
+			pcall(stopTween)
+			setStatus('dungeon: cutscene - waiting for the game to put us back')
+			task.wait(0.3)
+			return true
 		end
 		QS.wantMobs = true
 		local mobs = mobList()
@@ -13741,45 +14263,53 @@ local DungeonPlay = {}
 			elseif hpFrac >= 0.8 then
 				bossRecover = false
 			end
+			-- (v354, asked for: "for the low health dodge just go high up". Under 40%: straight up 100 studs
+			-- above the arena floor and held there until back at 80%, then down again where we were.)
 			if bossRecover then
-				local center = typeof(target) == 'Vector3' and target or hrp.Position
-				local near = mobs[1]
-				if near and near.d < 45 then
-					local away = flat(center - near.r.Position)
-					away = away.Magnitude > 1 and away.Unit or flat(hrp.Position - near.r.Position).Unit
-					local rpB = RaycastParams.new()
-					rpB.FilterType = Enum.RaycastFilterType.Exclude
-					rpB.FilterDescendantsInstances = { LocalPlayer.Character, workspace:FindFirstChild('Living') }
-					local spot
-					for _, rad in ipairs({ 50, 38, 26 }) do
-						for _, ang in ipairs({ 0, 35, -35, 70, -70 }) do
-							local a = math.rad(ang)
-							local dir = Vector3.new(away.X * math.cos(a) - away.Z * math.sin(a), 0, away.X * math.sin(a) + away.Z * math.cos(a))
-							local p0 = center + dir * rad
-							local hit = workspace:Raycast(p0 + Vector3.new(0, 25, 0), Vector3.new(0, -60, 0), rpB)
-							if hit and (p0 - near.r.Position).Magnitude > 35 then
-								spot = hit.Position + Vector3.new(0, 3, 0)
-								break
-							end
-						end
-						if spot then
-							break
-						end
-					end
-					if spot then
-						setStatus(('dungeon: boss - backing off to heal (%.0f%%, back in at 80%%)'):format(hpFrac * 100))
-						pcall(tweenTo, CFrame.new(spot), { noHop = true })
-						return true
-					end
+				if not G.FTSkyHold then
+					G.FTSkyHold = { back = hrp.Position }
+					pcall(stopTween)
+					hrp.AssemblyLinearVelocity = Vector3.zero
+					hrp.CFrame = CFrame.new(hrp.Position + Vector3.new(0, 100, 0))
+					hrp.Anchored = true
+					log(('boss: low health (%.0f%%) - up in the air to heal'):format(hpFrac * 100))
 				end
-				setStatus(('dungeon: boss - healing (%.0f%%, back in at 80%%)'):format(hpFrac * 100))
+				hrp.Anchored = true
+				setStatus(('dungeon: boss - healing high up (%.0f%%, back down at 80%%)'):format(hpFrac * 100))
 				task.wait(0.3)
 				return true
+			elseif G.FTSkyHold then
+				local back = G.FTSkyHold.back
+				G.FTSkyHold = nil
+				hrp.Anchored = false
+				hrp.AssemblyLinearVelocity = Vector3.zero
+				hrp.CFrame = CFrame.new(back + Vector3.new(0, 3, 0))
+				log(('boss: healed to %.0f%% - back down'):format(hpFrac * 100))
 			end
 		end
 		if mobs[1] and (kind == 'EclipseBoss' or (hpFrac < 0.35 and mobs[1].d < 40)) then
 			fightOnce(mobs[1])
 			return true
+		end
+		-- (v354, asked for: "there's a shop ... make sure it uses them when turned on in dungeon") Drinking
+		-- already runs everywhere (its own timer loop); the restock trip was only in the island loop, which a
+		-- dungeon never reaches. The temple has potion stalls by the arena rocks: with Auto luck / miner
+		-- potions on, it buys there once you are out, outside the lion puzzle and the boss fight.
+		if kind ~= 'EclipseBoss' and kind ~= 'StatuePuzzle' and (settings.autoLuckPotion or settings.autoMinerPotion) and Potions.load() and Potions.shop then
+			local near = false
+			for key, names in pairs(Potions.want) do
+				if settings[key] then
+					for _, nm in ipairs(names) do
+						local sp = Potions.stall(nm)
+						if sp and (sp - hrp.Position).Magnitude < 400 then
+							near = true
+						end
+					end
+				end
+			end
+			if near and Potions.step() then
+				return true
+			end
 		end
 		rockScan()
 		local target = workspace:GetAttribute('DungeonTarget')
@@ -13800,7 +14330,10 @@ local DungeonPlay = {}
 		-- (v341, asked for: mine the temple rocks before the boss. 12 spawn at the arena entrance - Moon
 		-- Stone 13,500 hp, Eclipse Rock 19,500 hp, 550+ damage a hit on Normal. Done on the walk into
 		-- the arena (a Go step, rocks within 300 studs), with the normal miner pointed at the run's zone.)
-		if kind == 'Go' and not mineDone[name] then
+		-- (v354, asked for: "mines the ores there infinitely") Dungeon: mine ores forever = no 5-minute cap,
+		-- and once every rock is down it waits at them for the respawn instead of going on to the boss.
+		local forever = settings.dungeonMineForever == true
+		if kind == 'Go' and (forever or not mineDone[name]) then
 			local rf = workspace:FindFirstChild('Rocks')
 			local zone = rf and rf:FindFirstChild(name)
 			local left = 0
@@ -13810,6 +14343,22 @@ local DungeonPlay = {}
 				if hb and (tonumber(m:GetAttribute('Health')) or 0) > 0 and typeof(workspace:GetAttribute('DungeonTarget')) == 'Vector3'
 					and (hb.Position - workspace:GetAttribute('DungeonTarget')).Magnitude < 400 then -- (v342: near the objective - the bot glides past them in one go)
 					left += 1
+				end
+			end
+			-- (v354, seen live: "why isn't it going over to the rocks" - the bag was full, 700/700, and full
+			-- bag = no damage. The island loop sells at Greedy Cey, but a dungeon never reaches it. He stands
+			-- in the temple too, and the sale goes through from anywhere: Auto sell ores is honoured here, with
+			-- your keep list. Auto sell off and full: say so instead of swinging at rocks that take nothing.)
+			if left > 0 then
+				local bagU, bagC = bagCapacity()
+				if sellNeeded() then
+					if sellOres() then
+						return true
+					end
+				elseif bagU and bagC and bagU >= bagC then
+					setStatus(('dungeon: bag is full (%d/%d) - rocks take no damage; turn on Auto sell ores to keep mining'):format(bagU, bagC))
+					task.wait(1)
+					return true
 				end
 			end
 			if left > 0 then
@@ -13840,7 +14389,7 @@ local DungeonPlay = {}
 						end
 					end)
 				end
-				if os.clock() - mineStart[name] > 300 then
+				if not forever and os.clock() - mineStart[name] > 300 then
 					mineDone[name] = true
 					log('mining: 5 min on the temple rocks - moving on to the boss')
 				else
@@ -13853,9 +14402,24 @@ local DungeonPlay = {}
 						setStatus(('dungeon: mining the temple rocks (%d left)'):format(left))
 						return true
 					end
+					if forever then
+						setStatus('dungeon: mine forever - ' .. tostring(G.FTStatus))
+						task.wait(0.5)
+						return true
+					end
 					mineDone[name] = true -- (none it can mine: too strong for the pickaxe, or no pickaxe)
 					log('mining: stopped - ' .. tostring(G.FTStatus))
 				end
+			elseif forever and mineStart[name] then
+				-- every rock is down: wait at the rocks for the respawn (fight what comes close)
+				local near = mobs[1]
+				if near and near.d < 25 then
+					fightOnce(near)
+				else
+					setStatus('dungeon: mine forever - all rocks mined, waiting for them to come back')
+					task.wait(0.5)
+				end
+				return true
 			elseif mineStart[name] then
 				mineDone[name] = true
 				log(('mining: all temple rocks done in %.0f s'):format(os.clock() - mineStart[name]))
@@ -13904,7 +14468,7 @@ local function mainLoop(myGen)
 				task.wait(0.5)
 				return
 			end
-			if workspace:GetAttribute('DungeonRun') and settings.autoDungeonPlay and DungeonPlay.step() then
+			if workspace:GetAttribute('DungeonRun') and (settings.autoDungeonPlay or settings.dungeonMineForever) and DungeonPlay.step() then
 				return
 			end
 			if game.PlaceId == 84980181568016 and workspace:GetAttribute('RaidRunStartedAt') and workspace:GetAttribute('AbyssRun') ~= true then
@@ -14494,6 +15058,17 @@ pcall(function()
 end)
 
 G.SB2ForgeToolsUnload = function(fromWindow)
+	pcall(function()
+		-- (v354: never leave the character hanging in the air from the low-health sky hold)
+		if G.FTSkyHold then
+			G.FTSkyHold = nil
+			local c = LocalPlayer.Character
+			local r = c and c:FindFirstChild('HumanoidRootPart')
+			if r then
+				r.Anchored = false
+			end
+		end
+	end)
 	pcall(Nav.saveEdges, true)
 	pcall(function()
 		LocalPlayer.Character:SetAttribute('EmoteWalkSpeed', nil)
