@@ -2448,17 +2448,36 @@ local function addLabel(box, text)
 		size2 = UDim2.new(1, 0, 1, 0),
 		wrap = true,
 	})
-	-- grow with wrap
-	row.Size = UDim2.new(1, -16, 0, math.max(18, select(2, Library:GetTextBounds(nil, text, nil, 11, 240))))
+	-- Grow with wrap, measured at the row's real width (narrow columns wrap more), and
+	-- re-measured whenever the text or the column width changes.
+	local curText = tostring(text or '')
+	local lastW, lastH = -1, -1
+	local function fit()
+		local w = row.AbsoluteSize.X
+		if w < 40 then
+			w = 240
+		end
+		local h = math.max(18, select(2, Library:GetTextBounds(nil, curText, nil, 11, w)) + 2)
+		if w == lastW and h == lastH then
+			return
+		end
+		lastW, lastH = w, h
+		row.Size = UDim2.new(1, -16, 0, h)
+	end
+	fit()
+	track(row:GetPropertyChangedSignal('AbsoluteSize'):Connect(fit))
 
 	local obj = {
 		Type = 'Label',
-		Text = tostring(text or ''),
+		Text = curText,
 		Destroyed = false,
 	}
 	function obj:SetText(t)
 		self.Text = tostring(t or '')
+		curText = self.Text
 		lab.Text = self.Text
+		lastW = -1
+		fit()
 	end
 
 	function obj:AddKeyPicker(idx, opts)
@@ -3589,19 +3608,59 @@ function Library:CreateWindow(info)
 		rightLay.SortOrder = Enum.SortOrder.LayoutOrder
 		rightLay.Parent = right
 
+		-- Columns always fit the page: two side by side while each gets >= MIN_COL, otherwise
+		-- the right column stacks under the left. Gaps shrink on narrow windows, and the
+		-- scrollbar's width is left free so nothing hides under it.
+		local MIN_COL = 200
+		local stacked = false
 		local function layoutCols()
 			local w = page.AbsoluteSize.X
 			if w < 50 then
 				return
 			end
-			local gap = 12
-			local colW = math.max(260, math.floor((w - gap * 3) / 2))
-			left.Size = UDim2.fromOffset(colW, 0)
-			right.Size = UDim2.fromOffset(colW, 0)
-			left.Position = UDim2.fromOffset(gap, gap)
-			right.Position = UDim2.fromOffset(gap * 2 + colW, gap)
+			-- AbsoluteSize is in screen pixels; offsets are unscaled when a UIScale is above us.
+			local scale = 1
+			local anc = page
+			while anc do
+				local us = anc:FindFirstChildOfClass('UIScale')
+				if us then
+					scale *= us.Scale
+				end
+				anc = anc.Parent
+				if anc and anc:IsA('LayerCollector') then
+					break
+				end
+			end
+			if scale > 0 then
+				w = w / scale
+			end
+			w -= page.ScrollBarThickness
+			local gap = (w < 520) and 8 or 12
+			local twoW = math.floor((w - gap * 3) / 2)
+			if twoW >= MIN_COL then
+				stacked = false
+				left.Size = UDim2.fromOffset(twoW, 0)
+				right.Size = UDim2.fromOffset(twoW, 0)
+				left.Position = UDim2.fromOffset(gap, gap)
+				right.Position = UDim2.fromOffset(gap * 2 + twoW, gap)
+			else
+				stacked = true
+				local colW = math.max(120, math.floor(w - gap * 2))
+				left.Size = UDim2.fromOffset(colW, 0)
+				right.Size = UDim2.fromOffset(colW, 0)
+				left.Position = UDim2.fromOffset(gap, gap)
+				local leftH = left.AbsoluteSize.Y / (scale > 0 and scale or 1)
+				local y = gap + ((leftH > 1) and (leftH + leftLay.Padding.Offset) or 0)
+				right.Position = UDim2.fromOffset(gap, math.floor(y))
+			end
 		end
 		track(page:GetPropertyChangedSignal('AbsoluteSize'):Connect(layoutCols))
+		-- Stacked mode: the right column follows the left one as boxes open/close.
+		track(left:GetPropertyChangedSignal('AbsoluteSize'):Connect(function()
+			if stacked then
+				layoutCols()
+			end
+		end))
 		task.defer(layoutCols)
 		task.delay(0.15, layoutCols)
 		task.delay(0.6, layoutCols)

@@ -8,7 +8,7 @@
 	Needs workspace/PlayerTools/AtaraxiaLibrary.lua. Autoload: autoexec/03_forgetools.lua.
 ]]
 
-local BUILD = 'forge-tools-v357'
+local BUILD = 'forge-tools-v358'
 local G = getgenv()
 local compile = loadstring or load
 -- (v328) load trace: every startup step and, for the first 2 minutes, memory every 0.5 s go to
@@ -14362,9 +14362,103 @@ local DungeonPlay = {}
 		if not hrp or not hum then
 			return true
 		end
+		-- 0) (v358, the user: "it tells you which way to go first, fix the script"). The game guides the
+		-- puzzle itself: the server puts a DungeonGuide direction (Vector3) on the lion model it wants
+		-- moved next, and DungeonGuideTurn = true when that lion wants a Turn instead - the client draws
+		-- its arrows from exactly these (DungeonQuests.updateLionArrows). Follow it, one move at a time;
+		-- the own planner below only runs when no guide is up.
+		local guidePick
+		do
+			local CS = game:GetService('CollectionService')
+			for _, gm in ipairs(CS:GetTagged('DungeonGuide')) do
+				local g = gm:IsA('Model') and gm:IsDescendantOf(workspace) and gm:GetAttribute('DungeonGuide')
+				if typeof(g) == 'Vector3' and flat(g).Magnitude > 0.01 then
+					local okB, cf = pcall(gm.GetBoundingBox, gm)
+					local c = okB and cf.Position or nil
+					local bestL, bestD
+					for _, L in ipairs(lions) do
+						if L.part == gm or L.part:IsDescendantOf(gm) then
+							bestL, bestD = L, 0
+							break
+						end
+						local d = c and (flat(L.part.Position) - flat(c)).Magnitude
+						if d and d < 14 and (not bestD or d < bestD) then
+							bestL, bestD = L, d
+						end
+					end
+					if bestL then
+						local gd = flat(g).Unit
+						-- snap onto the grid (the push code walks one of the 4 grid ways)
+						local du, dv = gd:Dot(U), gd:Dot(V)
+						local dir = math.abs(du) >= math.abs(dv) and U * (du >= 0 and 1 or -1) or V * (dv >= 0 and 1 or -1)
+						if gm:GetAttribute('DungeonGuideTurn') == true then
+							local L = bestL
+							local reachT = math.max(4, (tonumber(L.prompt.MaxActivationDistance) or 10) - 1.5)
+							if (L.part.Position - hrp.Position).Magnitude > reachT then
+								local away = flat(hrp.Position) - flat(L.part.Position)
+								away = away.Magnitude > 0.1 and away.Unit or U
+								local spot = flat(L.part.Position) + away * math.max(lionRadius(L) + 3, math.min(reachT - 1.5, 7))
+								walkTo(Vector3.new(spot.X, hrp.Position.Y, spot.Z), lions, U, V, nil)
+							end
+							-- (only ever the Turn prompt: the same lion also carries a hold-to-Reset one)
+							if L.prompt.ActionText == 'Turn' and fireproximityprompt then
+								setStatus('dungeon: lion puzzle - turning a lion (game guide)')
+								pcall(fireproximityprompt, L.prompt)
+							else
+								setStatus('dungeon: lion puzzle - guide says turn, waiting for the Turn prompt')
+							end
+							task.wait(0.7)
+							return true
+						end
+						-- (v358, seen live: every lion shows its own arrow at once, and taking the first one
+						-- pushed a lion that had another lion right in front of it on the same line - the game
+						-- refused it 20 times running. Score them: a lion with another lion ahead in its path
+						-- waits, and refused pushes count against that lion, so another arrow gets its turn.)
+						local blocked = false
+						for _, O in ipairs(lions) do
+							if O ~= bestL then
+								local off = flat(O.part.Position) - flat(bestL.part.Position)
+								local along = off:Dot(dir)
+								if along > 0.5 and along < CELL * 2.6 and (off - dir * along).Magnitude < CELL * 0.6 then
+									blocked = true
+								end
+							end
+						end
+						local sc = (pushFails[bestL.part] or 0) * 10 + (blocked and 25 or 0)
+						-- (v358, "didnt push the one statues all the way": one cell per walk-round. When a tile lies
+						-- straight ahead along the arrow, push all the way there in one walk; stop short of a lion.)
+						local n = 1
+						local lp0 = flat(bestL.part.Position)
+						local bestAlong
+						for _, t in ipairs(tiles) do
+							local off = flat(t.Position) - lp0
+							local along = off:Dot(dir)
+							if along > CELL * 0.5 and (off - dir * along).Magnitude < CELL * 0.6 and (not bestAlong or along < bestAlong) then
+								bestAlong = along
+							end
+						end
+						if bestAlong then
+							n = math.max(1, math.floor(bestAlong / CELL + 0.5))
+							for _, O in ipairs(lions) do
+								if O ~= bestL then
+									local off = flat(O.part.Position) - lp0
+									local along = off:Dot(dir)
+									if along > 0.5 and (off - dir * along).Magnitude < CELL * 0.6 then
+										n = math.min(n, math.max(1, math.floor(along / CELL + 0.5) - 1))
+									end
+								end
+							end
+						end
+						if not guidePick or sc < guidePick.score then
+							guidePick = { L = bestL, dir = dir, n = n, score = sc }
+						end
+					end
+				end
+			end
+		end
 		-- 1) a lion on a tile that still needs turning: press E on it
 		for _, L in ipairs(lions) do
-			if lionOnTile(L) and not lionDone(L) then
+			if not guidePick and lionOnTile(L) and not lionDone(L) then
 				-- (v354, asked for: "every rotation it tries to move it again even though it's in the right
 				-- spot": it walked up against the lion before every turn press, and the bump could shove it off
 				-- its tile. Turn from where we stand when in reach; otherwise stop at a distance, not beside it.)
@@ -14378,7 +14472,9 @@ local DungeonPlay = {}
 					walkTo(Vector3.new(spot.X, hrp.Position.Y, spot.Z), lions, U, V, nil)
 				end
 				setStatus('dungeon: lion puzzle - turning a lion (E)')
-				if fireproximityprompt then
+				-- (v358: Turn only - the same prompt reads "Reset" (hold 2.5 s) when the game does not
+				-- count the lion as on its tile, and firing that put the lion back to its start)
+				if fireproximityprompt and L.prompt.ActionText == 'Turn' then
 					pcall(fireproximityprompt, L.prompt)
 				end
 				task.wait(0.7)
@@ -14404,7 +14500,7 @@ local DungeonPlay = {}
 				todo[#todo + 1] = L
 			end
 		end
-		if #todo == 0 then
+		if #todo == 0 and not guidePick then
 			setStatus('dungeon: lion puzzle - all lions placed, waiting')
 			task.wait(0.5)
 			return true
@@ -14504,7 +14600,9 @@ local DungeonPlay = {}
 		end
 		perm(1, {}, {}, 0)
 		if not best then
-			return false, 'no tile left for a lion'
+			if not guidePick then
+				return false, 'no tile left for a lion'
+			end
 		end
 		-- room to stand behind the lion for a push this way: not inside another lion, no wall there
 		local function standOk(L, dir)
@@ -14530,8 +14628,8 @@ local DungeonPlay = {}
 			local o = Vector3.new(L.part.Position.X, y, L.part.Position.Z)
 			return workspace:Raycast(o, -dir * (back + 1.5), rp) == nil
 		end
-		local pick
-		for i, L in ipairs(todo) do
+		local pick = guidePick
+		for i, L in ipairs(guidePick and {} or todo) do
 			local r = rt[i][best[i]]
 			if r and #r.steps > 0 then
 				local di = r.steps[1]
@@ -14718,12 +14816,18 @@ local DungeonPlay = {}
 			away = away.Magnitude > 0.1 and away.Unit or Vector3.new(1, 0, 0)
 			local function inReach()
 				local _, h2 = char()
-				return h2 ~= nil and (posOf(bestP.Parent) - h2.Position).Magnitude <= reach
+				-- (v358: the statue's prompt goes away the moment someone - or StatueHoldE - awakens it;
+				-- that was "attempt to perform arithmetic on nil": stop the trip then too)
+				local p2 = bestP.Parent and bestP.Enabled and posOf(bestP.Parent)
+				if not p2 then
+					return true
+				end
+				return h2 ~= nil and (p2 - h2.Position).Magnitude <= reach
 			end
 			pcall(tweenTo, CFrame.new(pp + away * math.min(reach - 2, 8) + Vector3.new(0, 2, 0)), { abort = inReach })
 			pcall(stopTween)
 			_, hrp = char()
-			if not (hrp and inReach()) then
+			if not (hrp and inReach()) or not (bestP.Parent and bestP.Enabled) then
 				return true
 			end
 		end
