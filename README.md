@@ -22,3 +22,4 @@ Files are saved in your executor's `workspace/PlayerTools` folder, next to your 
 | `ForgeTools.lua` | The script |
 | `AtaraxiaLibrary.lua` | The menu library it uses |
 | `version.json` | The build the loader compares against |
+| `StatueHoldE.lua` | Standalone: holds E on the dungeon statues (F7 toggles). Not part of Forge Tools |

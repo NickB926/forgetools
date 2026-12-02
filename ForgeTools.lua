@@ -8,7 +8,7 @@
 	Needs workspace/PlayerTools/AtaraxiaLibrary.lua. Autoload: autoexec/03_forgetools.lua.
 ]]
 
-local BUILD = 'forge-tools-v354'
+local BUILD = 'forge-tools-v357'
 local G = getgenv()
 local compile = loadstring or load
 -- (v328) load trace: every startup step and, for the first 2 minutes, memory every 0.5 s go to
@@ -1421,6 +1421,14 @@ local function walkDirect(cf, opts)
 end
 
 local function tweenToRaw(cf, opts)
+	do
+		local _, hP = char()
+		if hP and hP.Position.Y < -10000 and workspace:GetAttribute('DungeonRun') and os.clock() - (G.FTParkedAt or os.clock()) < 30 then
+			G.FTParkedAt = G.FTParkedAt or os.clock()
+			task.wait(0.3)
+			return false -- (v355: parked for a dungeon cutscene - see tweenTo)
+		end
+	end
 	opts = opts or {}
 	local _, hrp, hum = char()
 	if not hrp or not hum or hum.Health <= 0 then
@@ -1743,6 +1751,18 @@ end
 
 local function tweenTo(cf, opts)
 	local trip = { dest = typeof(cf) == 'CFrame' and cf.Position or cf }
+	do
+		-- (v355, seen live: in the Eclipse merge cutscene the game parks us ~1,000,000 studs down; the fight
+		-- set off on a "long trip - gliding over (1000348 studs)" back to the boss and the run ended on the
+		-- spot, at 70% health. While parked in a dungeon, no trip at all - the game puts us back itself.)
+		local _, hP = char()
+		if hP and hP.Position.Y < -10000 and workspace:GetAttribute('DungeonRun') and os.clock() - (G.FTParkedAt or os.clock()) < 30 then
+			G.FTParkedAt = G.FTParkedAt or os.clock()
+			G.FTNavDbg = 'parked for a cutscene - not moving'
+			task.wait(0.3)
+			return false
+		end
+	end
 	if workspace:GetAttribute('AbyssRun') == true and not G.FTAbyssBack then
 		-- (v251, seen live: in an Abyss run it set off on a 6,732 stud glide out over the void, 6,000
 		-- studs past its floor. A floor is a few hundred studs across; the game moves us between
@@ -5418,7 +5438,9 @@ do
 		-- shines get a parry press too.)
 		local farK
 		local dS = (r.Position - hrp.Position).Magnitude
-		if dS > 16 then
+		if dS > 16 and not (G.FTDungeonBoss and m:GetAttribute('RaidBoss')) then
+			-- (v355: not for the temple bosses - Selun's marked strikes come from wherever she is, and at 400
+			-- studs up every one of her shines was dropped here as "too far", none parried)
 			-- (v269, seen live in a raid: with 14 mobs around, every shine from 16-40 studs away was being
 			-- answered too - a guard raised for attacks that cannot reach us, and every one of them also
 			-- held our own sword back: 3 swings in 15 s. Only true long-range attacks (40+ studs, the
@@ -6228,6 +6250,39 @@ local function kiteHeal()
 	end
 	statusLog[#statusLog + 1] = os.date('%H:%M:%S ') .. ('backed off at %d%% health: %d steps in %.0fs, now %d%%'):format(from, hops, os.clock() - t0, hum1 and hum1.MaxHealth > 0 and hum1.Health / hum1.MaxHealth * 100 or 0)
 end
+-- (v357, reported: "when low health tp it just sits there after - the mobs can still hit you" and, in
+-- a dungeon, "tps away ... and doesnt go back - u just die".) Below "Retreat to spawn" health: on an
+-- island it still goes to spawn, but while it heals it keeps stepping away from any mob that comes
+-- within 60 studs instead of standing there taking hits. In a dungeon there is no trip at all (the
+-- map's spawn is nowhere near the run): it backs off right where it is, then the run carries on.
+local function healSafely()
+	local inDungeon = workspace:GetAttribute('DungeonRun') ~= nil
+	if not inDungeon then
+		local spawn = workspace:FindFirstChild('SpawnLocation')
+		if spawn and spawn:IsA('BasePart') then
+			setStatus('low health — retreating to spawn')
+			tweenTo(spawn.CFrame + Vector3.new(0, spawn.Size.Y / 2 + 3, 0))
+		end
+	end
+	local t0 = os.clock()
+	local goal = math.clamp(tonumber(settings.healTo) or 60, 5, 100)
+	while alive and (inDungeon or settings.autoMobs or QS.wantMobs) and os.clock() - t0 < 120 do
+		local _, hrp, hum = char()
+		if not hrp or not hum or hum.Health <= 0 then
+			return
+		end
+		local pct = hum.MaxHealth > 0 and hum.Health / hum.MaxHealth * 100 or 100
+		if pct >= goal then
+			return
+		end
+		if mobsNear(hrp.Position, 60) > 0 then
+			kiteHeal() -- (steps away from them, up to 20 s; parries keep running)
+		else
+			setStatus(('healing (%.0f%%) — no mobs near'):format(pct))
+			task.wait(0.5)
+		end
+	end
+end
 -- (v262, asked for: "purely random whether I survive ... we need to do better". Traced on floor 65:
 -- a hit taken builds up to a 2 s "Stun" (a value in the character's Status folder). Stunned, no
 -- parry goes up, and the crowd's next hits land in full - 661 and 1,165 within 0.5 s of one stun,
@@ -6724,6 +6779,356 @@ G.FTSkillTry = function(target, hrp)
 	end
 	return false
 end
+-- (v355, asked for: "it sucks at parrying anything and or dodging attacks on these 3 bosses", "still
+-- getting hit by those floor strips", "the bosses still hit me that high so dodge whatever it is").
+-- Recorded two Eclipse Temple boss fights: every boss attack is announced to the client through
+-- EffectService.Event with its shape, place and time to land - BossTelegraph.circle (pos, radius, t),
+-- BossTelegraph.line (a, b, half width, t), SunBeam.warn (pos, 7, 0.79 s), Lattice.warn (the Moon
+-- Boss's floor strips: a 110-stud line, 6 wide, its dash 0.65 s later), GroundIndicator.show (the
+-- Lattice finale ring, 16 studs). The strips check only the map position, not the height: 400 studs
+-- up we were still hit by every one (and by Selun's marks, which bring her to you from 150 studs).
+-- So: each warning is kept as a zone until it has landed, and in the boss fight we step out of any
+-- zone we stand in, to the nearest spot clear of all of them, at once.
+local Zone = { list = {}, movers = {}, movedAt = 0, unknown = {}, n = 0,
+	-- (effects that are the hit itself, not a warning)
+	seenOk = { ['EyeAttacks.slamHit'] = true, ['MoonVeil.veil'] = true, ['MoonVeil.puff'] = true, ['SunBeam.beam'] = true, ['Lattice.dash'] = true,
+		['Sunburst.crash'] = true, ['Excalibur.strike'] = true } }
+G.FTZone = Zone
+do
+local function zFlat(v)
+	return Vector3.new(v.X, 0, v.Z)
+end
+local function zLog(s)
+	statusLog[#statusLog + 1] = os.date('%H:%M:%S ') .. s
+end
+function Zone.clean()
+	local now = os.clock()
+	for i = #Zone.list, 1, -1 do
+		if now > Zone.list[i].t1 then
+			table.remove(Zone.list, i)
+		end
+	end
+end
+local function zIn(z, p, pad)
+	local q = zFlat(p)
+	if z.c then
+		return (q - z.c).Magnitude < z.r + pad
+	end
+	local ab = z.b - z.a
+	local L2 = ab:Dot(ab)
+	local t = L2 > 0.01 and math.clamp((q - z.a):Dot(ab) / L2, 0, 1) or 0
+	return (z.a + ab * t - q).Magnitude < z.r + pad
+end
+local function zMoverIn(p, pad)
+	local now = os.clock()
+	local deb = workspace:FindFirstChild('Debris')
+	if not deb then
+		return nil
+	end
+	local q = zFlat(p)
+	for i = #Zone.movers, 1, -1 do
+		local mv = Zone.movers[i]
+		if now > mv.t1 then
+			table.remove(Zone.movers, i)
+		else
+			local f = deb:FindFirstChild(mv.name)
+			for _, ch in ipairs(f and f:GetChildren() or {}) do
+				local pos = ch:IsA('BasePart') and ch.Position or (ch:IsA('Model') and ch:GetPivot().Position)
+				if pos and (zFlat(pos) - q).Magnitude < mv.r + pad then
+					return mv
+				end
+			end
+		end
+	end
+	-- (the thrown shield - Aurel's, and the Sovereign's - orbits for ~2 s and hits again every 0.6 s)
+	for _, ch in ipairs(deb:GetChildren()) do
+		if ch:IsA('Model') and (ch.Name:find('BossShield') or ch.Name:find('Sunthrow')) then
+			local pos = ch:GetPivot().Position
+			if (zFlat(pos) - q).Magnitude < 9 + pad then
+				return Zone.shieldZ
+			end
+		end
+	end
+	return nil
+end
+Zone.shieldZ = { why = 'thrown shield', t1 = math.huge }
+function Zone.unsafe(p, pad, hardOnly)
+	local now = os.clock()
+	for _, z in ipairs(Zone.list) do
+		if now <= z.t1 and now >= (z.t0 or 0) and not (hardOnly and z.soft) and zIn(z, p, pad or 0) then
+			return z
+		end
+	end
+	if not hardOnly then
+		return zMoverIn(p, pad or 0)
+	end
+	return nil
+end
+local function zAdd(z, dur)
+	z.t1 = os.clock() + dur
+	Zone.list[#Zone.list + 1] = z
+	Zone.n += 1
+end
+pcall(function()
+	if G.FTZoneConn then
+		G.FTZoneConn:Disconnect()
+	end
+	local ES = Knit.GetService('EffectService')
+	G.FTZoneConn = ES.Event:Connect(function(mod, fn, _, a1, a2, a3, a4)
+		if workspace:GetAttribute('DungeonStep') ~= 10 then
+			return
+		end
+		local okN, name = pcall(function()
+			return mod.Name == 'Handler' and mod.Parent.Name or mod.Name
+		end)
+		if not okN then
+			return
+		end
+		local key = name .. '.' .. tostring(fn)
+		local V = typeof(a1) == 'Vector3'
+		if key == 'BossTelegraph.circle' and V then
+			-- (Selun's Crescent Descent: the 12-stud landing is followed by a slash 0.3 s later - kept up longer)
+			-- (and the Sovereign's 19-stud Eclipsefall hits three times, the last 1.5 s in)
+			local r0, t0 = tonumber(a2) or 10, tonumber(a3) or 1
+			zAdd({ c = zFlat(a1), r = r0 + 2.5, why = 'circle' }, t0 + (r0 >= 18 and 1.2 or t0 < 0.5 and 0.6 or 0.2))
+		elseif key == 'BossTelegraph.line' and V and typeof(a2) == 'Vector3' then
+			zAdd({ a = zFlat(a1), b = zFlat(a2), r = (tonumber(a3) or 3) + 2.5, why = 'line' }, (tonumber(a4) or 1) + 0.25)
+		elseif key == 'SunBeam.warn' and V then
+			zAdd({ c = zFlat(a1), r = (tonumber(a2) or 7) + 2.5, why = 'sun beam' }, (tonumber(a3) or 0.8) + 0.2)
+		elseif key == 'SunBeam.pool' and V then
+			zAdd({ c = zFlat(a1), r = (tonumber(a2) or 6) + 1.5, why = 'sun pool', soft = true }, tonumber(a3) or 2.5)
+		elseif key == 'Lattice.warn' and V and typeof(a2) == 'Vector3' then
+			local a, b = zFlat(a1), zFlat(a2)
+			local u = (b - a).Magnitude > 0.1 and (b - a).Unit or Vector3.zero
+			-- (6 studs either side of the line: with 3 we were still hit by 4 strips in one fight)
+			zAdd({ a = a - u * 8, b = b + u * 8, r = 6 + 3, why = 'floor strip' }, (tonumber(a3) or 0.61) + 0.35)
+		elseif key == 'Sunburst.leap' and typeof(a2) == 'Vector3' then
+			-- (Aurel's leap: lands 1.34 s later 30 studs round, 3x damage - one took 22% of our health)
+			zAdd({ c = zFlat(a2), r = 30 + 3.5, why = 'sun leap' }, (tonumber(a3) or 1.32) + 0.2)
+		elseif key == 'Excalibur.charge' and typeof(a2) == 'Vector3' and typeof(a3) == 'Vector3' then
+			-- (the Sovereign's great sword: 2.5 s of charge, then a 130-stud, 24-wide slam along that line)
+			local d = zFlat(a3)
+			d = d.Magnitude > 0.01 and d.Unit or Vector3.new(0, 0, -1)
+			zAdd({ a = zFlat(a2) - d * 4, b = zFlat(a2) + d * 134, r = 12 + 3, why = 'great sword', boss = a1 }, 2.9)
+		elseif key == 'Excalibur.cancel' then
+			for _, z in ipairs(Zone.list) do
+				if z.boss == a1 and z.why == 'great sword' then
+					z.t1 = 0
+				end
+			end
+		elseif key == 'Sunwalk.start' and type(a1) == 'string' then
+			-- (the Sovereign's walking suns: a folder of orbs that drift after us for 12 s, 14 studs round)
+			Zone.movers[#Zone.movers + 1] = { name = a1, r = 14 + 2.5, t1 = os.clock() + 15, why = 'walking sun' }
+		elseif key == 'GroundIndicator.show' and V and typeof(a2) == 'Vector3' then
+			zAdd({ c = zFlat(a1), r = math.max(a2.Y, a2.Z) / 2 + 2.5, why = 'ring' }, (tonumber(a3) or 0.5) + 0.3)
+		elseif key == 'MoonVeil.mark' and a1 == LocalPlayer.Character then
+			-- (Selun's mark: she comes in behind us and strikes 0.6 s later, from any distance - a guard up
+			-- for that moment takes the hit down from ~11% to ~2%; the parry cue gets its own press too)
+			Zone.markAt = os.clock()
+			task.delay(0.3, function()
+				if settings.autoBlock and Block.hold then
+					pcall(Block.hold, 0.55)
+				end
+			end)
+		elseif not Zone.unknown[key] and not Zone.seenOk[key] and (V or typeof(a1) == 'CFrame') then
+			Zone.unknown[key] = true
+			zLog('boss effect not handled yet: ' .. key)
+		end
+	end)
+end)
+local zParams = RaycastParams.new()
+zParams.FilterType = Enum.RaycastFilterType.Exclude
+local function zBosses()
+	local t = {}
+	local lv = workspace:FindFirstChild('Living')
+	for _, m in ipairs(lv and lv:GetChildren() or {}) do
+		if m:GetAttribute('RaidBoss') and not Players:GetPlayerFromCharacter(m) then
+			local h = m:FindFirstChildOfClass('Humanoid')
+			local r = m:FindFirstChild('HumanoidRootPart')
+			if h and r and h.Health > 0 then
+				t[#t + 1] = r
+			end
+		end
+	end
+	return t
+end
+Zone.bosses = zBosses
+-- the nearest spot (on floor) clear of every zone; `keep` = a boss root to stay near (melee)
+function Zone.safeSpot(from, keep, minD)
+	local c = char()
+	zParams.FilterDescendantsInstances = { c, workspace:FindFirstChild('Living'), workspace:FindFirstChild('Debris') }
+	local best, bestS
+	for _, d in ipairs({ 4, 6, 9, 12, 16, 21, 27, 34, 40 }) do
+		if not minD or d >= minD then
+			for k = 0, 15 do
+				local ang = k * math.pi / 8
+				local p = from + Vector3.new(math.cos(ang) * d, 0, math.sin(ang) * d)
+				if not Zone.unsafe(p, 1.5) then
+					local fl = workspace:Raycast(p + Vector3.new(0, 10, 0), Vector3.new(0, -40, 0), zParams)
+					if fl and not Lava.at(fl.Position + Vector3.new(0, 3, 0)) then
+						local s = d
+						if keep then
+							s += math.abs((zFlat(p) - zFlat(keep.Position)).Magnitude - 9) * 0.35
+						end
+						if not bestS or s < bestS then
+							best, bestS = Vector3.new(p.X, fl.Position.Y + 3, p.Z), s
+						end
+					end
+				end
+			end
+			if best and d >= 9 then
+				break
+			end
+		end
+	end
+	return best
+end
+function Zone.escape()
+	if not (settings.autoDungeonPlay and workspace:GetAttribute('DungeonStep') == 10) then
+		return false
+	end
+	local _, hrp, hum = char()
+	if not (hrp and hum and hum.Health > 0) or G.FTSkyHold or hrp.Position.Y < -10000 then
+		return false -- (not hrp.Anchored: a glide anchors us, and every warning that came mid-glide went undodged)
+	end
+	Zone.clean()
+	local z = Zone.unsafe(hrp.Position, 0.5)
+	if not z then
+		return false
+	end
+	local bs = zBosses()
+	local keep
+	for _, r in ipairs(bs) do
+		if not keep or (r.Position - hrp.Position).Magnitude < (keep.Position - hrp.Position).Magnitude then
+			keep = r
+		end
+	end
+	local spot = Zone.safeSpot(hrp.Position, keep)
+	if not spot then
+		return false
+	end
+	local moved = (spot - hrp.Position).Magnitude
+	pcall(stopTween)
+	hrp.Anchored = false
+	local look = keep and Vector3.new(keep.Position.X, spot.Y, keep.Position.Z) or (spot + hrp.CFrame.LookVector)
+	hrp.CFrame = CFrame.lookAt(spot, look)
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	Zone.movedAt = os.clock()
+	Zone.dodges = (Zone.dodges or 0) + 1
+	if os.clock() - (Zone.loggedAt or 0) > 1 then
+		Zone.loggedAt = os.clock()
+		zLog(('boss: stepped out of a %s (%.0f studs)'):format(z.why, moved))
+	end
+	return true
+end
+-- (v355, seen live: a death at 400 studs up in the statue step - Reapers and mages hit us up there
+-- too, anchored with no guard. Low health in a dungeon now means keeping away on the floor, weapon out
+-- so the guard answers: 40 studs from the bosses in the boss fight, 130 from every mob elsewhere.
+-- Returns false when no floor spot far enough is found (the caller then goes up as before).)
+function Zone.kite(boss, mobs, hpFrac)
+	local _, hrp = char()
+	if not hrp then
+		return false
+	end
+	if G.FTSkyHold then
+		local back = G.FTSkyHold.back
+		G.FTSkyHold = nil
+		hrp.Anchored = false
+		hrp.CFrame = CFrame.new(back + Vector3.new(0, 3, 0))
+	end
+	pcall(equip, 'Weapon')
+	local foes = {}
+	if boss then
+		foes = zBosses()
+	else
+		for _, e in ipairs(mobs or {}) do
+			if e.r then
+				foes[#foes + 1] = e.r
+			end
+		end
+	end
+	local keep, flee = boss and 30 or 70, boss and 40 or 130
+	local nd = math.huge
+	for _, r in ipairs(foes) do
+		nd = math.min(nd, (r.Position - hrp.Position).Magnitude)
+	end
+	local msg = ('dungeon: low health - keeping away from %s (%.0f%%, back in at 80%%)'):format(boss and 'the bosses' or 'the mobs', hpFrac * 100)
+	if nd >= keep then
+		setStatus(msg)
+		task.wait(0.15)
+		return true
+	end
+	if os.clock() - (Zone.kiteAt or 0) < 0.6 then
+		task.wait(0.05)
+		return true
+	end
+	local c = char()
+	zParams.FilterDescendantsInstances = { c, workspace:FindFirstChild('Living'), workspace:FindFirstChild('Debris') }
+	local tgt = workspace:GetAttribute('DungeonTarget')
+	local mid = boss and typeof(tgt) == 'Vector3' and tgt or nil
+	local best, bs
+	for _, d in ipairs(boss and { 25, 40, 55 } or { 50, 70, 90, 130, 170 }) do
+		for k = 0, 15 do
+			local ang = k * math.pi / 8
+			local p = hrp.Position + Vector3.new(math.cos(ang) * d, 0, math.sin(ang) * d)
+			local far = math.huge
+			for _, r in ipairs(foes) do
+				far = math.min(far, (zFlat(r.Position) - zFlat(p)).Magnitude)
+			end
+			if far >= flee * 0.85 and not Zone.unsafe(p, 2) and (not mid or (p - mid).Magnitude < 70) then
+				local fl = workspace:Raycast(p + Vector3.new(0, 40, 0), Vector3.new(0, -120, 0), zParams)
+				-- (v356, "why am i stuck outside the map": a ring spot 90-210 studs out landed in a gap inside
+				-- the temple's walls - floor mesh under it, rock over it. Now the spot must be in plain sight
+				-- from where we stand (nothing solid between), with head room over it.)
+				local seen, room = false, false
+				if fl then
+					local spot = fl.Position + Vector3.new(0, 3, 0)
+					local los = workspace:Raycast(hrp.Position, spot - hrp.Position, zParams)
+					seen = los == nil or (los.Position - spot).Magnitude < 2
+					room = workspace:Raycast(spot, Vector3.new(0, 12, 0), zParams) == nil
+				end
+				if fl and seen and room and math.abs(fl.Position.Y - hrp.Position.Y) < 35 and not Lava.at(fl.Position + Vector3.new(0, 3, 0)) then
+					local sc = d - math.min(far, flee * 1.5) * 0.3
+					if not bs or sc < bs then
+						best, bs = Vector3.new(p.X, fl.Position.Y + 3, p.Z), sc
+					end
+				end
+			end
+		end
+	end
+	if not best then
+		return false
+	end
+	Zone.kiteAt = os.clock()
+	setStatus(msg)
+	pcall(tweenTo, CFrame.new(best), { abort = function()
+		local _, hk = char()
+		return not hk or Zone.unsafe(hk.Position, 0.5) ~= nil
+	end })
+	return true
+end
+task.spawn(function()
+	local seenDeb = {}
+	while alive do
+		if workspace:GetAttribute('DungeonStep') == 10 then
+			pcall(Zone.escape)
+			-- (names of new effect models in the fight, once each - to find the attacks still missing)
+			pcall(function()
+				for _, ch in ipairs(workspace.Debris:GetChildren()) do
+					if (ch:IsA('Model') or ch:IsA('Folder')) and not seenDeb[ch.Name] then
+						seenDeb[ch.Name] = true
+						zLog('boss fight effect model: ' .. ch.Name .. ' (' .. ch.ClassName .. ', ' .. #ch:GetChildren() .. ' parts)')
+					end
+				end
+			end)
+			task.wait()
+		else
+			task.wait(0.5)
+		end
+	end
+end)
+end
+
 local function fightOnce(forced)
 	local function allowed()
 		-- (v320: in a raid, Auto kill mobs switched off ends the fight at once - a fight already under
@@ -6742,7 +7147,10 @@ local function fightOnce(forced)
 		kiteHeal()
 		return true
 	elseif lowHp() then
-		retreatAndHeal()
+		-- (v357, reported: "it also tps away if u're low hp and doesnt go back - u just die". In a
+		-- dungeon the map's SpawnLocation is nowhere near the run: back off from the mobs right here
+		-- and heal, then the run carries on from where it is.)
+		healSafely()
 		return true
 	end
 	local target = forced or mobList()[1]
@@ -7133,6 +7541,15 @@ local function fightOnce(forced)
 	end
 	local retargetAt, regroupAt = os.clock() + 1, 0
 	while alive and allowed() and target.m.Parent and target.h.Health > 0 and os.clock() - t0 < 45 do
+		-- (v355) boss fight: while a warning covers the boss's side, or we just stepped out of one, hold
+		-- here (the guard still answers swings) instead of walking back into it
+		if G.FTDungeonBoss and Zone.list[1] then
+			local _, hz = char()
+			if hz and (Zone.unsafe(hz.Position, 0.5) or Zone.unsafe(target.r.Position, 6, true)) then
+				task.wait()
+				continue
+			end
+		end
 		if crowdCheck() ~= crowd0 and not strikeAt then
 			return true -- (the crowd came or went: start over in the other style)
 		end
@@ -7140,7 +7557,7 @@ local function fightOnce(forced)
 			kiteHeal()
 			return true
 		elseif lowHp() then
-			retreatAndHeal()
+			healSafely()
 			return true
 		end
 		-- Several mobs: do not chase the one we started on while another is right on top of us.
@@ -7247,8 +7664,11 @@ local function fightOnce(forced)
 		if hrp and target.h and target.r.Parent then
 			G.FTStallBy = G.FTStallBy or setmetatable({}, { __mode = 'k' })
 			local sp = G.FTStallBy[target.m]
-			if not sp or target.h.Health < sp.hp - 1 or now - sp.seen > 5 then
-				sp = { hp = target.h.Health, at = now, hover = sp and now - sp.seen <= 5 and sp.hover or nil }
+			-- (v355: an Armored mob takes our hits on its Armor first - its Health does not move for a long
+			-- while. Seen live: the Eclipse Sovereign was "left for 30 s" mid fight, the bot walking about.)
+			local hpA = target.h.Health + (tonumber(target.m:GetAttribute('Armor')) or 0)
+			if not sp or hpA < sp.hp - 1 or now - sp.seen > 5 then
+				sp = { hp = hpA, at = now, hover = sp and now - sp.seen <= 5 and sp.hover or nil }
 				G.FTStallBy[target.m] = sp
 			end
 			sp.seen = now
@@ -7267,7 +7687,7 @@ local function fightOnce(forced)
 					statusLog[#statusLog + 1] = os.date('%H:%M:%S ') .. ('no damage to %s in 10 s and out of reach - moved beside it at its height'):format(target.m.Name)
 				end
 			end
-			if stall > 45 then
+			if stall > 45 and not (workspace:GetAttribute('DungeonRun') and target.m:GetAttribute('RaidBoss')) then
 				mobNoRoute[target.m] = now + 30
 				G.FTStallSkip = (G.FTStallSkip or 0) + 1
 				statusLog[#statusLog + 1] = os.date('%H:%M:%S ') .. ('no damage to %s in 45 s - leaving it for 30 s'):format(target.m.Name)
@@ -7573,7 +7993,7 @@ MineHooks.defend = function(th)
 		if stuckN < 6 then
 			return
 		end
-		if spawn and spawn:IsA('BasePart') then
+		if spawn and spawn:IsA('BasePart') and not workspace:GetAttribute('DungeonRun') then -- (v357: not in a dungeon)
 			tweenTo(spawn.CFrame + Vector3.new(0, spawn.Size.Y / 2 + 3, 0))
 		end
 		local t0 = os.clock()
@@ -7586,7 +8006,7 @@ MineHooks.defend = function(th)
 			if p2 >= math.clamp(tonumber(settings.healTo) or 60, 5, 100) then
 				return
 			end
-			if mineThreat() and p2 < 40 then
+			if mineThreat() then -- (v357: at any health - it used to stand and take hits above 40%)
 				-- still being chased: keep moving rather than standing still
 				local th2 = mineThreat()
 				if th2 then
@@ -13679,7 +14099,7 @@ local DungeonPlay = {}
 						end
 						if y > voidY + 5 and hum.FloorMaterial ~= Enum.Material.Air then
 							lastSafe = hrp.Position
-						elseif y < voidY - 20 and not (G.FTParkedAt and os.clock() - G.FTParkedAt < 4) then
+						elseif y < voidY - 20 and not (G.FTParkedAt and os.clock() - G.FTParkedAt < 30) then
 							local tgt = workspace:GetAttribute('DungeonTarget')
 							local to = typeof(tgt) == 'Vector3' and tgt or lastSafe
 							if to then
@@ -13928,7 +14348,7 @@ local DungeonPlay = {}
 	local function besideLion(L, hrp)
 		local away = flat(hrp.Position - L.part.Position)
 		away = away.Magnitude > 0.1 and away.Unit or Vector3.new(1, 0, 0)
-		local p = L.part.Position + away * 7
+		local p = L.part.Position + away * (lionRadius(L) + 3)
 		return Vector3.new(p.X, hrp.Position.Y, p.Z)
 	end
 	local function solvePuzzle()
@@ -13989,6 +14409,81 @@ local DungeonPlay = {}
 			task.wait(0.5)
 			return true
 		end
+		-- 3) (v356) the lions move on the server's own grid, one cell per bump, and the game refuses some
+		-- pushes with nothing there to see (measured: the lions are anchored and a refused push only
+		-- wobbles it; "trying to push the statue to the other spot": it pushed each lion at the tile the
+		-- game would not take it to, over and over, until the user swapped them by hand). So: every
+		-- refused push is remembered (2 refusals = a wall), each lion's route goes round the walls and
+		-- the other lions (fewest pushes), and the lion-to-tile matching uses those routes, so a lion
+		-- that cannot get to one tile is sent to the other.
+		local walls = pushFails.walls
+		local wkey = tostring(tiles[1].Position)
+		if not walls or walls.key ~= wkey then
+			walls = { key = wkey }
+			pushFails.walls = walls
+		end
+		local o0 = flat(tiles[1].Position)
+		local function cellOf(p)
+			local d = flat(p) - o0
+			return math.floor(d:Dot(U) / CELL + 0.5), math.floor(d:Dot(V) / CELL + 0.5)
+		end
+		local DIRS = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
+		local u0, u1, v0, v1 = math.huge, -math.huge, math.huge, -math.huge
+		for _, p in ipairs(tiles) do
+			local a, b = cellOf(p.Position)
+			u0, u1, v0, v1 = math.min(u0, a), math.max(u1, a), math.min(v0, b), math.max(v1, b)
+		end
+		for _, O in ipairs(lions) do
+			local a, b = cellOf(O.part.Position)
+			u0, u1, v0, v1 = math.min(u0, a), math.max(u1, a), math.min(v0, b), math.max(v1, b)
+		end
+		local function route(L, tile)
+			local su, sv = cellOf(L.part.Position)
+			local tu, tv = cellOf(tile.Position)
+			local occ = {}
+			for _, O in ipairs(lions) do
+				if O ~= L then
+					local a, b = cellOf(O.part.Position)
+					occ[a .. ',' .. b] = true
+				end
+			end
+			local prev = { [su .. ',' .. sv] = false }
+			local q, head = { { su, sv } }, 1
+			while q[head] do
+				local c = q[head]
+				head += 1
+				if c[1] == tu and c[2] == tv then
+					break
+				end
+				local ck = c[1] .. ',' .. c[2]
+				for di, d in ipairs(DIRS) do
+					local nu, nv = c[1] + d[1], c[2] + d[2]
+					local k = nu .. ',' .. nv
+					if prev[k] == nil and nu >= u0 and nu <= u1 and nv >= v0 and nv <= v1 and not occ[k] and not occ[(c[1] - d[1]) .. ',' .. (c[2] - d[2])] and (walls[ck .. ',' .. di] or 0) < 2 then
+						prev[k] = { ck, di }
+						q[#q + 1] = { nu, nv }
+					end
+				end
+			end
+			local k = tu .. ',' .. tv
+			if prev[k] == nil then
+				return nil
+			end
+			local steps = {}
+			while prev[k] do
+				table.insert(steps, 1, prev[k][2])
+				k = prev[k][1]
+			end
+			return steps, su .. ',' .. sv
+		end
+		local rt = {}
+		for i, L in ipairs(todo) do
+			rt[i] = {}
+			for j, t in ipairs(free) do
+				local steps, from = route(L, t)
+				rt[i][j] = steps and { steps = steps, from = from } or false
+			end
+		end
 		local best, bestCost = nil, math.huge
 		local function perm(i, used, acc, cost)
 			if cost >= bestCost then
@@ -13998,12 +14493,11 @@ local DungeonPlay = {}
 				best, bestCost = table.clone(acc), cost
 				return
 			end
-			for j, t in ipairs(free) do
+			for j in ipairs(free) do
 				if not used[j] then
-					local du, dv = cellsBetween(todo[i].part.Position, t.Position, U, V)
 					used[j] = true
-					acc[i] = t
-					perm(i + 1, used, acc, cost + math.abs(du) + math.abs(dv))
+					acc[i] = j
+					perm(i + 1, used, acc, cost + (rt[i][j] and #rt[i][j].steps or 1000))
 					used[j] = false
 				end
 			end
@@ -14012,46 +14506,48 @@ local DungeonPlay = {}
 		if not best then
 			return false, 'no tile left for a lion'
 		end
-		-- 3) pick a lion whose path is clear of the other lions, and push it one cell
-		local function blocked(L, from, dir, n)
-			for k = 1, n do
-				local c = from + dir * (CELL * k)
-				for _, O in ipairs(lions) do
-					if O ~= L and (flat(O.part.Position) - flat(c)).Magnitude < CELL * 0.6 then
-						return true
+		-- room to stand behind the lion for a push this way: not inside another lion, no wall there
+		local function standOk(L, dir)
+			local p = flat(L.part.Position)
+			local back = lionRadius(L) + 2.5
+			local s = p - dir * back
+			for _, O in ipairs(lions) do
+				if O ~= L then
+					local d = flat(O.part.Position) - s
+					if math.abs(d:Dot(dir)) < lionRadius(O) + 1.5 and (d - dir * d:Dot(dir)).Magnitude < lionRadius(O) + 1.5 then
+						return false
 					end
 				end
 			end
-			return false
+			local rp = RaycastParams.new()
+			rp.FilterType = Enum.RaycastFilterType.Exclude
+			local ex = { LocalPlayer.Character }
+			for _, O in ipairs(lions) do
+				ex[#ex + 1] = O.part -- (not its parent: that model also holds the room's pillars)
+			end
+			rp.FilterDescendantsInstances = ex
+			local y = (hrp and hrp.Position.Y or L.part.Position.Y)
+			local o = Vector3.new(L.part.Position.X, y, L.part.Position.Z)
+			return workspace:Raycast(o, -dir * (back + 1.5), rp) == nil
 		end
-		local pick, risky
+		local pick
 		for i, L in ipairs(todo) do
-			if (pushFails[L.part] or 0) < 3 then
-				local du, dv = cellsBetween(L.part.Position, best[i].Position, U, V)
-				local p0 = flat(L.part.Position)
-				local legs = {}
-				if dv ~= 0 then
-					legs[#legs + 1] = { dir = V * math.sign(dv), n = math.abs(dv), other = U * math.sign(du), m = math.abs(du) }
+			local r = rt[i][best[i]]
+			if r and #r.steps > 0 then
+				local di = r.steps[1]
+				local n = 1
+				while r.steps[n + 1] == di do
+					n += 1
 				end
-				if du ~= 0 then
-					legs[#legs + 1] = { dir = U * math.sign(du), n = math.abs(du), other = V * math.sign(dv), m = math.abs(dv) }
-				end
-				for _, g in ipairs(legs) do
-					local corner = p0 + g.dir * (CELL * g.n)
-					if not blocked(L, p0, g.dir, g.n) and not blocked(L, corner, g.other, g.m) then
-						pick = { L = L, dir = g.dir, n = g.n }
-						break
-					end
-				end
-				if pick then
+				local dir = U * DIRS[di][1] + V * DIRS[di][2]
+				if standOk(L, dir) then
+					pick = { L = L, dir = dir, n = n, wall = r.from .. ',' .. di }
 					break
-				end
-				if not risky and legs[1] then
-					risky = { L = L, dir = legs[1].dir, n = 1 }
+				else
+					walls[r.from .. ',' .. di] = 2 -- (no room to stand behind it for that push)
 				end
 			end
 		end
-		pick = pick or risky
 		if not pick then
 			-- stuck: reset a lion (hold E on its Reset prompt)
 			local L = todo[1]
@@ -14069,7 +14565,9 @@ local DungeonPlay = {}
 		end
 		local L, dir, cells = pick.L, pick.dir, math.max(1, pick.n or 1)
 		local start = L.part.Position
-		local stand = flat(start) - dir * (CELL * 0.8)
+		-- (v356: 0.8 cell = 9.1 studs back was inside the lion itself (half-width 10.2): it never got
+		-- there, ended up at a corner, and shoved the lion sideways or not at all. Stand just behind its back.)
+		local stand = flat(start) - dir * (lionRadius(L) + 2.5)
 		stand = Vector3.new(stand.X, hrp.Position.Y, stand.Z)
 		setStatus(('dungeon: lion puzzle - pushing a lion %d cell%s'):format(cells, cells == 1 and '' or 's'))
 		walkTo(stand, lions, U, V, L)
@@ -14086,7 +14584,7 @@ local DungeonPlay = {}
 			local off0 = flat(hrp.Position) - flat(L.part.Position)
 			local back0 = -off0:Dot(dir)
 			local lat0 = (off0 + dir * back0).Magnitude
-			if back0 < CELL * 0.3 or lat0 > CELL * 0.35 then
+			if back0 < lionRadius(L) - 1 or lat0 > CELL * 0.35 then
 				log(('puzzle: not lined up behind the lion (%.1f behind, %.1f to the side) - walking round again'):format(back0, lat0))
 				walkTo(stand, lions, U, V, L)
 				task.wait(0.2)
@@ -14137,7 +14635,7 @@ local DungeonPlay = {}
 				-- stalled part-way: back off a little, line up behind the lion's centre, push again
 				retries += 1
 				log(('puzzle: push stalled at %.1f of %d cells - backing up and pushing again'):format(m / CELL, cells))
-				local back = flat(L.part.Position) - dir * (CELL * 0.8)
+				local back = flat(L.part.Position) - dir * (lionRadius(L) + 2)
 				steer = Vector3.zero
 				local tb = os.clock()
 				while os.clock() - tb < 1.2 do
@@ -14168,6 +14666,13 @@ local DungeonPlay = {}
 		end
 		if moved < CELL * 0.5 then
 			pushFails[L.part] = (pushFails[L.part] or 0) + 1
+			local w = pushFails.walls
+			if w and pick.wall then
+				w[pick.wall] = (w[pick.wall] or 0) + 1
+				if w[pick.wall] >= 2 then
+					log('puzzle: the game refuses that push - routing round it (' .. pick.wall .. ')')
+				end
+			end
 			log(('puzzle: push did not move the lion (%.1f studs, try %d)'):format(moved, pushFails[L.part]))
 		else
 			pushFails[L.part] = 0
@@ -14305,7 +14810,7 @@ local DungeonPlay = {}
 		if hrp.Position.Y < -10000 then
 			G.FTParkedAt = G.FTParkedAt or os.clock()
 		end
-		if hrp.Position.Y < -10000 and os.clock() - G.FTParkedAt < 4 then
+		if hrp.Position.Y < -10000 and os.clock() - G.FTParkedAt < 30 then
 			-- (the game has us parked for a cutscene: no gliding back from a million studs away)
 			pcall(stopTween)
 			setStatus('dungeon: cutscene - waiting for the game to put us back')
@@ -14341,7 +14846,59 @@ local DungeonPlay = {}
 			end
 			-- (v354, asked for: "for the low health dodge just go high up". Under 40%: straight up 100 studs
 			-- above the arena floor and held there until back at 80%, then down again where we were.)
-			if bossRecover then
+			if bossRecover and Zone.kite(kind == 'EclipseBoss', mobs, hpFrac) then
+				return true
+			elseif bossRecover and kind == 'EclipseBoss' then
+				-- (v355, traced: up in the air the temple bosses still hit us - the floor strips go by map
+				-- position only and Selun's marks fetch her to us; anchored up there the guard never came up
+				-- and the bot died at 675 high twice. In the boss fight it now keeps its distance on the floor
+				-- instead: 30+ studs from every boss, warnings dodged, weapon out so marks get blocked.)
+				if G.FTSkyHold then
+					local back = G.FTSkyHold.back
+					G.FTSkyHold = nil
+					hrp.Anchored = false
+					hrp.CFrame = CFrame.new(back + Vector3.new(0, 3, 0))
+				end
+				pcall(equip, 'Weapon')
+				local near, nd
+				for _, r in ipairs(Zone.bosses()) do
+					local d = (r.Position - hrp.Position).Magnitude
+					if not nd or d < nd then
+						near, nd = r, d
+					end
+				end
+				if near and nd < 30 and os.clock() - (Zone.kiteAt or 0) > 0.6 then
+					local tgt = workspace:GetAttribute('DungeonTarget')
+					local mid = typeof(tgt) == 'Vector3' and tgt or hrp.Position
+					local best, bs
+					for k = 0, 11 do
+						local ang = k * math.pi / 6
+						local p = near.Position + Vector3.new(math.cos(ang) * 40, 0, math.sin(ang) * 40)
+						local far = true
+						for _, r in ipairs(Zone.bosses()) do
+							if (r.Position - p).Magnitude < 28 then
+								far = false
+							end
+						end
+						if far and not Zone.unsafe(p, 2) and (p - mid).Magnitude < 70 then
+							local sc = (p - hrp.Position).Magnitude
+							if not bs or sc < bs then
+								best, bs = p, sc
+							end
+						end
+					end
+					if best then
+						Zone.kiteAt = os.clock()
+						pcall(tweenTo, CFrame.new(Vector3.new(best.X, hrp.Position.Y, best.Z)), { abort = function()
+							local _, hk = char()
+							return not hk or Zone.unsafe(hk.Position, 0.5) ~= nil
+						end })
+					end
+				end
+				setStatus(('dungeon: low health - keeping away from the bosses (%.0f%%, back in at 80%%)'):format(hpFrac * 100))
+				task.wait(0.1)
+				return true
+			elseif bossRecover then
 				if not G.FTSkyHold then
 					G.FTSkyHold = { back = hrp.Position }
 					pcall(stopTween)
@@ -14393,7 +14950,11 @@ local DungeonPlay = {}
 		if kind == 'StatuePuzzle' and goal == 4 then
 			-- (v354, asked for: "attack these mobs as it goes, only the push puzzle" - skeletons and spiders
 			-- chip at us between pushes. Within 15 studs: fight it first, then back to the lions.)
-			if mobs[1] and mobs[1].d < 15 then
+			-- (v356, asked for: "its not attacking the mobs enough, need to clear them as we go" - at 15 studs
+			-- the Axe Skeletons (24% a hit) chipped it under 40% and sent it off to heal. Clear the room
+			-- first: any mob within 45 studs is fought before the next push; they come in waves, so the
+			-- pushes go on between them.)
+			if mobs[1] and mobs[1].d < 45 then
 				fightOnce(mobs[1])
 				return true
 			end
