@@ -2,12 +2,14 @@
 -- Taken from ForgeTools (holdNearestPrompt). Nothing else from ForgeTools is in here.
 --
 -- What it does: inside a dungeon run, on the statue steps (PillarCharge / PillarCore / Activate),
--- it holds E on the nearest statue prompt that is in reach. Lion-puzzle prompts are left alone.
--- By default it does not move you; walk near a statue and it does the hold.
+-- it holds E on the statue closest to YOU that is in reach (not the marked one). Lion-puzzle
+-- prompts are left alone. By default it does not move you; walk near a statue and it does the hold.
+-- It also skips the dungeon cutscenes (presses the game's own Skip as soon as it shows up).
 --
 -- F7 = on/off.  Run the script again = the old copy stops and a fresh one starts.
 
-local WALK_TO_STATUE = false -- true = also walk to the nearest statue (normal walking, no teleport)
+local WALK_TO_STATUE = false -- true = also walk to the closest statue (normal walking, no teleport)
+local AUTO_SKIP_CUTSCENES = true -- false = leave the cutscenes alone
 local TOGGLE_KEY = Enum.KeyCode.F7
 
 local Players = game:GetService('Players')
@@ -71,8 +73,7 @@ local function nearestStatue(hrp)
 	if not lv then
 		return nil
 	end
-	local target = workspace:GetAttribute('DungeonTarget')
-	local from = typeof(target) == 'Vector3' and target or hrp.Position
+	local from = hrp.Position -- closest to you, not the marked one
 	local best, bestD
 	for _, d in ipairs(lv:GetDescendants()) do
 		if d:IsA('ProximityPrompt') and d.Enabled and d.Name ~= 'DungeonLion' then
@@ -111,10 +112,44 @@ local conn = UIS.InputBegan:Connect(function(input, gp)
 	print('[StatueHoldE] ' .. (me.on and 'ON' or 'OFF'))
 end)
 
+-- Auto skip cutscenes: the game's Skip button (PlayerGui.DungeonCutsceneSkip) sends
+-- RaidService:SkipCutscene(); send the same thing the moment that button appears.
+local skipConn
+local function skipCutscene()
+	task.spawn(function()
+		task.wait(0.3)
+		local ok, Knit = pcall(require, RS.Shared.Packages.Knit)
+		local svc = ok and Knit.GetService('RaidService')
+		if svc and svc.SkipCutscene then
+			pcall(function()
+				local r = svc:SkipCutscene()
+				if type(r) == 'table' and r.catch then
+					r:catch(function() end)
+				end
+			end)
+			print('[StatueHoldE] skipped a cutscene')
+		end
+	end)
+end
+if AUTO_SKIP_CUTSCENES then
+	local pg = LocalPlayer:WaitForChild('PlayerGui')
+	skipConn = pg.ChildAdded:Connect(function(c)
+		if me.on and c.Name == 'DungeonCutsceneSkip' then
+			skipCutscene()
+		end
+	end)
+	if pg:FindFirstChild('DungeonCutsceneSkip') then
+		skipCutscene()
+	end
+end
+
 function me.stop()
 	me.alive = false
 	pcall(function()
 		conn:Disconnect()
+	end)
+	pcall(function()
+		skipConn:Disconnect()
 	end)
 end
 
