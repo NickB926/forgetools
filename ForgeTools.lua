@@ -8,7 +8,7 @@
 	Needs workspace/PlayerTools/AtaraxiaLibrary.lua. Autoload: autoexec/03_forgetools.lua.
 ]]
 
-local BUILD = 'forge-tools-v358'
+local BUILD = 'forge-tools-v362'
 local G = getgenv()
 local compile = loadstring or load
 -- (v328) load trace: every startup step and, for the first 2 minutes, memory every 0.5 s go to
@@ -214,6 +214,15 @@ local function combatStyle()
 	if G.FTDungeonBoss and cs == 'Attack only' and workspace:GetAttribute('DungeonRun') then
 		return 'Hit & run'
 	end
+	-- (v359, asked for: "either figure out how to avoid attacks entirely or block em" - Mythic temple mobs,
+	-- Attack only traded hits with Onis / Samurai Apes (24-43% a hit) and died 76% -> 0 in 4 s. Inside a
+	-- dungeon run, outside the boss fight, Attack only is fought as Block / parry. Saved settings untouched.)
+	if G.FTDungeonStyle and not G.FTDungeonBoss and workspace:GetAttribute('DungeonRun') and workspace:GetAttribute('AbyssRun') ~= true then
+		return G.FTDungeonStyle -- (v362: test-only switch for measuring styles in the temple; never saved)
+	end
+	if cs == 'Attack only' and not G.FTDungeonBoss and workspace:GetAttribute('DungeonRun') and workspace:GetAttribute('AbyssRun') ~= true then
+		return 'Block / parry'
+	end
 	-- (v252, asked for: "crowd mode". Measured in the Abyss with 8-10 mobs around: 2.5 attack shines
 	-- a second, 167 of 394 block presses refused, 61 hits in 75 s. A block cannot cover hits that
 	-- close together, so with 5 or more mobs in reach a Block / parry fight is fought as Hit & run.)
@@ -221,6 +230,10 @@ local function combatStyle()
 		return 'Hit & run'
 	end
 	return cs
+end
+local function blockOn() -- (Auto block, or a dungeon run where combatStyle() turned Attack only into blocking)
+	return settings.autoBlock == true or (workspace:GetAttribute('DungeonRun') ~= nil and not G.FTDungeonBoss
+		and workspace:GetAttribute('AbyssRun') ~= true and (STYLE_BASE[settings.combatStyle] or settings.combatStyle) == 'Attack only')
 end
 local function save()
 	pcall(writefile, SETTINGS_PATH, HttpService:JSONEncode(settings))
@@ -2075,6 +2088,7 @@ function Nav.escape()
 	setStatus('no way out on foot from here, and no clear way over either')
 	return false
 end
+G.FTNav = Nav -- (v362: for live probes - which part of the mover a freeze sits in)
 
 local function equip(toolName)
 	local c, _, hum = char()
@@ -5280,7 +5294,7 @@ do
 		local entry = { id = id, t = t0, m = m, r = r, hitAt = hitAt }
 		pending[#pending + 1] = entry
 		-- Block / parry style only (hit & run dodges instead).
-		if combatStyle() ~= 'Block / parry' or not settings.autoBlock or not c:FindFirstChild('Weapon') then
+		if combatStyle() ~= 'Block / parry' or not blockOn() or not c:FindFirstChild('Weapon') then
 			return
 		end
 		if (r.Position - hrp.Position).Magnitude > 16 then
@@ -5428,7 +5442,7 @@ do
 		end
 		local c, hrp = char()
 		local r = m:FindFirstChild('HumanoidRootPart') or m.PrimaryPart
-		if combatStyle() ~= 'Block / parry' or not settings.autoBlock or not (c and hrp and r and c:FindFirstChild('Weapon')) then
+		if combatStyle() ~= 'Block / parry' or not blockOn() or not (c and hrp and r and c:FindFirstChild('Weapon')) then
 			return
 		end
 		-- (v260, asked for: the Spirit Golem's ranged attack. Traced: the golem shines before it fires
@@ -5575,7 +5589,7 @@ do
 				while alive and Block.hits[1] do
 					local ch = LocalPlayer.Character
 					local st = ch and ch:FindFirstChild('Status')
-					if not (tc and st and ch:FindFirstChild('Weapon')) or combatStyle() ~= 'Block / parry' or not settings.autoBlock then
+					if not (tc and st and ch:FindFirstChild('Weapon')) or combatStyle() ~= 'Block / parry' or not blockOn() then
 						break
 					end
 					local t = os.clock()
@@ -5915,7 +5929,7 @@ do
 		-- STARTING its attack, after it had been quiet for 2-7 s: we step up to it, it attacks the moment
 		-- we are in reach, and we swing the same moment. So next to a mob that has not attacked lately
 		-- the first swing waits 0.4 s: if it winds up, the wind-up rule above holds the sword.)
-		if combatStyle() == 'Block / parry' and settings.autoBlock then
+		if combatStyle() == 'Block / parry' and blockOn() then
 			local _, hrp0 = char()
 			local living = workspace:FindFirstChild('Living')
 			if hrp0 and living then
@@ -6926,7 +6940,7 @@ pcall(function()
 			-- for that moment takes the hit down from ~11% to ~2%; the parry cue gets its own press too)
 			Zone.markAt = os.clock()
 			task.delay(0.3, function()
-				if settings.autoBlock and Block.hold then
+				if blockOn() and Block.hold then
 					pcall(Block.hold, 0.55)
 				end
 			end)
@@ -7609,7 +7623,7 @@ local function fightOnce(forced)
 				G.FTWarnEnd = nil
 			end
 			swingTick(reach)
-		elseif combatStyle() == 'Block / parry' and settings.autoBlock then
+		elseif combatStyle() == 'Block / parry' and blockOn() then
 			-- Hold block for the whole warned swing (halves the hit, parries it when the timing lines up).
 			-- (v202, traced with two Onis: this hold and the shine presses fought over the block - 30
 			-- press / release pairs in 3 s, none came up, and a block that IS held through a shine has
@@ -14102,6 +14116,12 @@ local DungeonPlay = {}
 						elseif y < voidY - 20 and not (G.FTParkedAt and os.clock() - G.FTParkedAt < 30) then
 							local tgt = workspace:GetAttribute('DungeonTarget')
 							local to = typeof(tgt) == 'Vector3' and tgt or lastSafe
+							-- (v360, Mythic lion puzzle: knocked off the floor chasing a Watcher, put back at the step's
+							-- marker - the temple entrance, not the puzzle floor - and died there 4 s later. Back to the
+							-- last floor we stood on instead, when that is near the marker.)
+							if lastSafe and (typeof(tgt) ~= 'Vector3' or (lastSafe - tgt).Magnitude < 400) then
+								to = lastSafe
+							end
 							if to then
 								pcall(stopTween)
 								hrp.AssemblyLinearVelocity = Vector3.zero
@@ -14268,6 +14288,18 @@ local DungeonPlay = {}
 		end
 		return n
 	end
+	-- (v359, "its just not focusing on the mobs enough": traced - an ape stood on us through an 11 s push,
+	-- 100% to 1%, weapon away. Any walk or push in the puzzle now stops the moment a mob is within 30 studs;
+	-- the dungeon loop fights it and the puzzle picks up again after.)
+	local function mobsOnUs()
+		local _, hy = char()
+		for _, e in ipairs(mobList()) do -- (the fighter's own list: never stop for a mob it would not fight)
+			if e.d < 20 and hy and math.abs(e.r.Position.Y - hy.Position.Y) < 14 then
+				return true
+			end
+		end
+		return false
+	end
 	local function walkRoute(pts, y)
 		local _, hrp, hum = char()
 		if not (hrp and hum) then
@@ -14284,6 +14316,9 @@ local DungeonPlay = {}
 		local ok = true
 		local lastP, lastT = flat(hrp.Position), os.clock()
 		while cur <= #pts do
+			if mobsOnUs() then
+				break -- (counts as arrived: no hop; solvePuzzle sees the mob and hands over)
+			end
 			local here = flat(hrp.Position)
 			local to = pts[cur] - here
 			if to.Magnitude < 1.6 then
@@ -14352,6 +14387,10 @@ local DungeonPlay = {}
 		return Vector3.new(p.X, hrp.Position.Y, p.Z)
 	end
 	local function solvePuzzle()
+		G.FTCurFn = 'solvePuzzle'
+		if mobsOnUs() then
+			return true
+		end
 		local tiles, lions = puzzleParts()
 		if #tiles == 0 or #lions == 0 then
 			return false, 'no puzzle pieces found yet'
@@ -14419,8 +14458,8 @@ local DungeonPlay = {}
 							if O ~= bestL then
 								local off = flat(O.part.Position) - flat(bestL.part.Position)
 								local along = off:Dot(dir)
-								if along > 0.5 and along < CELL * 2.6 and (off - dir * along).Magnitude < CELL * 0.6 then
-									blocked = true
+								if along > 0.5 and along < CELL * 2.6 and (off - dir * along).Magnitude < CELL * 1.7 then
+									blocked = true -- (bodies would touch: ~1.8 cells wide each)
 								end
 							end
 						end
@@ -14437,19 +14476,43 @@ local DungeonPlay = {}
 								bestAlong = along
 							end
 						end
+						if not bestAlong then
+							-- (v360, seen live on Mythic: the last lion's tile lay diagonal from the arrow, so every
+							-- push was 1 cell, then a walk round, swarmed each time - 3 min on one lion, died twice.
+							-- The arrow's path is an L: push straight on until the lion is level with its free tile
+							-- (the corner), in one walk.)
+							local bestD
+							for _, t in ipairs(tiles) do
+								local taken = false
+								for _, O in ipairs(lions) do
+									if O ~= bestL and (flat(O.part.Position) - flat(t.Position)).Magnitude < CELL * 0.6 then
+										taken = true
+									end
+								end
+								local off = flat(t.Position) - lp0
+								local along = off:Dot(dir)
+								if not taken and along > CELL * 0.5 and (not bestD or off.Magnitude < bestD) then
+									bestD, bestAlong = off.Magnitude, along
+								end
+							end
+						end
 						if bestAlong then
 							n = math.max(1, math.floor(bestAlong / CELL + 0.5))
 							for _, O in ipairs(lions) do
 								if O ~= bestL then
 									local off = flat(O.part.Position) - lp0
 									local along = off:Dot(dir)
-									if along > 0.5 and (off - dir * along).Magnitude < CELL * 0.6 then
-										n = math.min(n, math.max(1, math.floor(along / CELL + 0.5) - 1))
+									if along > 0.5 and (off - dir * along).Magnitude < CELL * 1.7 then
+										n = math.min(n, math.max(1, math.floor(along / CELL + 0.5) - 2))
 									end
 								end
 							end
 						end
-						if not guidePick or sc < guidePick.score then
+						-- (v358, seen live: the two last lions' arrows pointed into each other, one cell apart
+						-- sideways - 119 refused pushes in 20 minutes. The game's arrow ignores the other lions.
+						-- A blocked lion, or one refused twice, is not taken from the arrow: if no arrowed lion is
+						-- free, the own planner below (routes round lions and remembered refusals) decides.)
+						if not blocked and (pushFails[bestL.part] or 0) < 2 and (not guidePick or sc < guidePick.score) then
 							guidePick = { L = bestL, dir = dir, n = n, score = sc }
 						end
 					end
@@ -14536,11 +14599,18 @@ local DungeonPlay = {}
 		local function route(L, tile)
 			local su, sv = cellOf(L.part.Position)
 			local tu, tv = cellOf(tile.Position)
-			local occ = {}
+			local occ, occC = {}, {}
 			for _, O in ipairs(lions) do
 				if O ~= L then
 					local a, b = cellOf(O.part.Position)
-					occ[a .. ',' .. b] = true
+					-- (v358: a lion is ~1.8 cells wide, so two lions collide unless 2+ cells apart on
+					-- one axis: block the 3x3 round each other lion; the stand spot only needs its centre free)
+					for da = -1, 1 do
+						for db = -1, 1 do
+							occ[(a + da) .. ',' .. (b + db)] = true
+						end
+					end
+					occC[a .. ',' .. b] = true
 				end
 			end
 			local prev = { [su .. ',' .. sv] = false }
@@ -14555,7 +14625,7 @@ local DungeonPlay = {}
 				for di, d in ipairs(DIRS) do
 					local nu, nv = c[1] + d[1], c[2] + d[2]
 					local k = nu .. ',' .. nv
-					if prev[k] == nil and nu >= u0 and nu <= u1 and nv >= v0 and nv <= v1 and not occ[k] and not occ[(c[1] - d[1]) .. ',' .. (c[2] - d[2])] and (walls[ck .. ',' .. di] or 0) < 2 then
+					if prev[k] == nil and nu >= u0 and nu <= u1 and nv >= v0 and nv <= v1 and not occ[k] and not occC[(c[1] - d[1]) .. ',' .. (c[2] - d[2])] and (walls[ck .. ',' .. di] or 0) < 2 then
 						prev[k] = { ck, di }
 						q[#q + 1] = { nu, nv }
 					end
@@ -14670,7 +14740,7 @@ local DungeonPlay = {}
 		setStatus(('dungeon: lion puzzle - pushing a lion %d cell%s'):format(cells, cells == 1 and '' or 's'))
 		walkTo(stand, lions, U, V, L)
 		_, hrp, hum = char()
-		if not hrp or not hum then
+		if not hrp or not hum or mobsOnUs() then
 			return true
 		end
 		solidBody()
@@ -14706,7 +14776,12 @@ local DungeonPlay = {}
 		local t0, best = os.clock(), 0
 		local stopAt = (cells - 1) * CELL + CELL * 0.5
 		local retries = 0
+		local byMob = false
 		while true do
+			if mobsOnUs() then
+				byMob = true
+				break
+			end
 			local lp_ = flat(L.part.Position)
 			local m = (lp_ - flat(start)):Dot(dir)
 			if m >= stopAt then
@@ -14762,7 +14837,9 @@ local DungeonPlay = {}
 			local along = d2:Dot(dir)
 			log(('puzzle: pushed a lion %.1f cells in one walk (wanted %d, %.1f studs off line)'):format(along / CELL, cells, (d2 - dir * along).Magnitude))
 		end
-		if moved < CELL * 0.5 then
+		if byMob then
+			log('puzzle: mob on us - stopped the push to fight it')
+		elseif moved < CELL * 0.5 then
 			pushFails[L.part] = (pushFails[L.part] or 0) + 1
 			local w = pushFails.walls
 			if w and pick.wall then
@@ -14923,6 +15000,23 @@ local DungeonPlay = {}
 		end
 		QS.wantMobs = true
 		local mobs = mobList()
+		-- (v362, "mobs spawn too fast so they constantly get focused": the game holds ~4-5 alive and refills
+		-- each kill, so the hall never clears. Fight the ones that kill first - Samurai Ape (30-43% a hit),
+		-- Juggernaut, Warlord Oni - before the nearest; only mobs up on our floor.)
+		local function dangerFoe(radius)
+			local best, bs
+			for _, e in ipairs(mobs) do
+				if e.d < radius and math.abs(e.r.Position.Y - hrp.Position.Y) < 14 then
+					local n = e.m.Name
+					local bonus = (n:find('Samurai') or n:find('Juggernaut')) and 45 or n:find('Oni') and 30 or n:find('Slime') and 15 or 0
+					local sc = e.d - bonus
+					if not bs or sc < bs then
+						best, bs = e, sc
+					end
+				end
+			end
+			return best
+		end
 		-- (fights are started "forced": fightOnce on its own refuses here when Auto kill mobs is off,
 		-- as the dungeon shares the raid place - that was the bot standing still saying "fighting")
 		-- (v339, asked for: "focus on the objectives rather than mobs, cuz mobs keep spawning". Mobs are
@@ -14950,7 +15044,37 @@ local DungeonPlay = {}
 			end
 			-- (v354, asked for: "for the low health dodge just go high up". Under 40%: straight up 100 studs
 			-- above the arena floor and held there until back at 80%, then down again where we were.)
-			if bossRecover and Zone.kite(kind == 'EclipseBoss', mobs, hpFrac) then
+			-- (v359, asked for: "kill these, idk what its doing but its fucking up badly" - Mythic lion puzzle,
+			-- Pyrixl: under 40% it ran from the Sand apes / Abyssal Watchers, they chased it, it went 400 up
+			-- and died there twice. Outside the boss fight, low health no longer runs: a mob within 45 studs
+			-- is fought down (killing it is what stops the damage); with none close it stands and heals.)
+			if bossRecover and kind ~= 'EclipseBoss' then
+				if G.FTSkyHold then
+					local back = G.FTSkyHold.back
+					G.FTSkyHold = nil
+					hrp.Anchored = false
+					hrp.CFrame = CFrame.new(back + Vector3.new(0, 3, 0))
+				end
+				-- (v361, recorded: at 20-25% it stood in 3 Samurai Apes + a Savage Ape, all within 5 studs, and
+				-- swung until it died - one block cannot cover four. Low and 2+ mobs on us: kite off (the ground
+				-- kite kept it alive before; the sky hold was what killed it). One mob, or none close: fight on.)
+				local close = 0
+				for _, e in ipairs(mobs) do
+					if e.d < 25 and math.abs(e.r.Position.Y - hrp.Position.Y) < 14 then
+						close += 1
+					end
+				end
+				if close >= 2 and Zone.kite(false, mobs, hpFrac) then
+					return true
+				end
+				local foe = dangerFoe(45)
+				if foe then
+					fightOnce(foe)
+					return true
+				end
+				-- (none close: carry on with the step between waves - the next wave gets fought as it comes)
+			end
+			if bossRecover and kind == 'EclipseBoss' and Zone.kite(true, mobs, hpFrac) then
 				return true
 			elseif bossRecover and kind == 'EclipseBoss' then
 				-- (v355, traced: up in the air the temple bosses still hit us - the floor strips go by map
@@ -15002,7 +15126,7 @@ local DungeonPlay = {}
 				setStatus(('dungeon: low health - keeping away from the bosses (%.0f%%, back in at 80%%)'):format(hpFrac * 100))
 				task.wait(0.1)
 				return true
-			elseif bossRecover then
+			elseif bossRecover and kind == 'EclipseBoss' then
 				if not G.FTSkyHold then
 					G.FTSkyHold = { back = hrp.Position }
 					pcall(stopTween)
@@ -15058,9 +15182,14 @@ local DungeonPlay = {}
 			-- the Axe Skeletons (24% a hit) chipped it under 40% and sent it off to heal. Clear the room
 			-- first: any mob within 45 studs is fought before the next push; they come in waves, so the
 			-- pushes go on between them.)
-			if mobs[1] and mobs[1].d < 45 then
-				fightOnce(mobs[1])
-				return true
+			-- (v359: 45 -> 80 studs, the whole room is cleared before a push starts.)
+			-- (v360: only mobs up on the puzzle floor - chasing one over the edge dropped us out of the map.)
+			do -- (80 -> 50 studs: Mythic spawns one every 2-3 s, at 80 a push came every ~2 min)
+				local foe = dangerFoe(50)
+				if foe then
+					fightOnce(foe)
+					return true
+				end
 			end
 			local ok, why = solvePuzzle()
 			if not ok then
@@ -15070,6 +15199,22 @@ local DungeonPlay = {}
 			return true
 		end
 		if kind == 'PillarCharge' or kind == 'PillarCore' or kind == 'Activate' then
+			-- (v361, "it got passed once, and then it died at the thing after": the last pillar group and the
+			-- last statue start a mob wave (Juggernaut / Onis / Slimes on Mythic); it went in at 62-79% and was
+			-- dead 3-6 s later. Before that last press: up to 90% first, fighting whatever is close.)
+			local prog = tonumber(workspace:GetAttribute('DungeonProgress')) or 0
+			local waveNext = (kind == 'PillarCharge' and goal == 9 and prog >= 6) or (kind == 'Activate' and goal == 4 and prog >= 3)
+			if waveNext and hpFrac < 0.9 then
+				local foe = dangerFoe(50)
+				if foe then
+					fightOnce(foe)
+					return true
+				end
+				pcall(stopTween)
+				setStatus(('dungeon: healing to 90%% before the wave (%.0f%%)'):format(hpFrac * 100))
+				task.wait(0.3)
+				return true
+			end
 			if holdNearestPrompt(st) then
 				return true
 			end

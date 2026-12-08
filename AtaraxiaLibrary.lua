@@ -3316,17 +3316,23 @@ function Library:CreateWindow(info)
 		if sub == '' then
 			sub = tostring(info.Title or 'Ataraxia') .. ' · custom chrome'
 		end
-		-- Never put a long quote in the chrome — tiny fonts drop glyphs.
-		if #sub > 48 then
-			sub = string.sub(sub, 1, 45) .. '…'
-		end
-		mkLabel(header, sub, {
+		-- Full line (was cut at 48 chars). Shrinks a little if the window is narrow, but never
+		-- below 12 so the small font doesn't drop letters.
+		local subLbl = mkLabel(header, sub, {
 			font = Enum.Font.SourceSans,
 			size = 14,
 			color = C.muted,
 			size2 = UDim2.new(1, -120, 0, 16),
 			pos = UDim2.fromOffset(16, 30),
 		})
+		if typeof(subLbl) == 'Instance' and subLbl:IsA('TextLabel') then
+			subLbl.TextScaled = true
+			subLbl.TextTruncate = Enum.TextTruncate.AtEnd
+			local lim = Instance.new('UITextSizeConstraint')
+			lim.MaxTextSize = 14
+			lim.MinTextSize = 12
+			lim.Parent = subLbl
+		end
 	end
 
 	-- Per-script version (bottom-left): CreateWindow{ Version = "1.2.3" } or
